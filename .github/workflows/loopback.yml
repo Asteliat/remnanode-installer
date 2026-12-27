@@ -1,0 +1,58 @@
+name: Xray loopback
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'fix/**', 'codex/installer-v2-rc']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  traffic:
+    name: HTTP through XHTTP and HY2
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Извлечь Xray и геоданные из образа ноды
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(awk -F'"' '/^NODE_IMAGE="remnawave\/node[:@]/{print $2;exit}' install.sh)
+          test -n "$image"
+          mkdir -m 700 "$RUNNER_TEMP/xray"
+          docker run --rm --network none --entrypoint sh \
+            --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/xray:/out" "$image" -ec '
+              binary=$(command -v xray || true)
+              [ -n "$binary" ] || binary=/usr/local/bin/xray
+              cp "$binary" /out/xray
+              chmod 755 /out/xray
+              for file in geoip.dat geosite.dat; do
+                for dir in "${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" "$(dirname "$binary")" \
+                           /usr/share/xray /usr/local/share/xray /etc/xray /var/lib/xray; do
+                  if [ -r "$dir/$file" ]; then
+                    cp "$dir/$file" /out/
+                    break
+                  fi
+                done
+                test -s "/out/$file" || { echo "Не найден $file в образе ноды"; exit 1; }
+              done
+            '
+          docker image inspect --format '{{.Id}}' "$image"
+
+      - name: Передать контрольный HTTP-ответ через все входы трёх профилей
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --read-only \
+            --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+            -v "$RUNNER_TEMP/xray:/xray:ro" -e XRAY_LOCATION_ASSET=/xray \
+            -v "$PWD:/src:ro" -w /src python:3.13-bookworm \
+            bash -ec '/xray/xray version && python3 tests/loopback.py /xray/xray'
