@@ -1591,6 +1591,25 @@ apply_tuning() {
 # END TUNING
 
 # BEGIN INSTALL_STATE
+verify_saved_node_env() {
+    # Compare data as text. Never source Docker's env file or print its values.
+    local row name raw key_seen=false port_seen=false
+    while IFS= read -r row || [ -n "$row" ]; do
+        row="${row%$'\r'}"
+        case "$row" in
+            ''|\#*) continue ;;
+            NODE_PORT=*) [ "$port_seen" = false ] || return 1; port_seen=true ;;
+            SECRET_KEY=*) [ "$key_seen" = false ] || return 1; key_seen=true ;;
+            *) return 1 ;;
+        esac
+        name="${row%%=*}"
+        raw="${row#*=}"
+        case "$raw" in \'*\'|\"*\") raw="${raw:1:-1}" ;; esac
+        [ -n "$raw" ] && [ "$raw" = "${OLD[$name]:-}" ] || return 1
+    done < "$NODE_DIR/.env"
+    [ "$key_seen" = true ] && [ "$port_seen" = true ]
+}
+
 install_receipt() {
     sha256sum < "${BASH_SOURCE[0]}" || return 1
     sha256sum "$ANSWERS_FILE" "$NODE_DIR/.env" "$NODE_DIR/docker-compose.yml" \
@@ -3275,6 +3294,10 @@ if [ "$SKIP_FIREWALL" = true ]; then warn "UFW пропущен. Огранич�
 if [ -e "$NODE_DIR/.env" ] || [ -e "$NODE_DIR/docker-compose.yml" ]; then
     if [ ! -s "$NODE_DIR/.env" ] || [ ! -s "$NODE_DIR/docker-compose.yml" ] || [ ! -s "$ANSWERS_FILE" ]; then
         die "Неполная или сторонняя нода. Сначала сохраните и сверьте .env, Compose и ответы."
+    fi
+    verify_saved_node_env || die "Запись остановлена. Порт или ключ в .env отличаются от сохранённых ответов либо есть дополнительные поля. Сверьте рабочую ноду и answers.env. Не заменяйте .env вслепую."
+    if [ "${OLD[SCHEMA]:-}" != 2 ]; then
+        warn "Проверьте фактический исходящий IPv4 панели перед переносом. В старых ответах может остаться прежний адрес."
     fi
     if [ -f "$STATE_DIR/managed.sha256" ] && ! sha256sum --status -c "$STATE_DIR/managed.sha256"; then
         die "Обнаружена ручная правка .env ноды. Сверьте её с answers.env до применения."

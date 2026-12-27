@@ -69,6 +69,30 @@ UFW_POLICY_MOCK = '''
 
 
 class InstallerTests(unittest.TestCase):
+    def test_existing_env_must_match_saved_state_before_migration(self):
+        body = function("verify_saved_node_env") + """
+NODE_DIR=.
+declare -A OLD=([NODE_PORT]=20301 [SECRET_KEY]=test-current-only)
+NODE_PORT=20302
+verify_saved_node_env
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            for value, expected in [
+                ("# node\nNODE_PORT=20301\nSECRET_KEY=test-current-only\n", True),
+                ("NODE_PORT='20301'\r\nSECRET_KEY=\"test-current-only\"\r\n", True),
+                ("NODE_PORT=20302\nSECRET_KEY=test-current-only", False),
+                ("NODE_PORT=20301\nSECRET_KEY=other-value", False),
+                ("NODE_PORT=20301\nSECRET_KEY=test-current-only\nOTHER=1", False),
+                ("NODE_PORT=20301\nSECRET_KEY=test-current-only\nNODE_PORT=20301", False),
+                ("NODE_PORT=20301\nSECRET_KEY=$(touch BAD)", False),
+            ]:
+                path.write_bytes(value.encode())
+                result = shell(body, tmp)
+                self.assertNotIn("test-current-only", result.stdout + result.stderr)
+                self.assertFalse((Path(tmp) / "BAD").exists())
+                self.check(result, expected)
+
     def check(self, result, success=True):
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
 
