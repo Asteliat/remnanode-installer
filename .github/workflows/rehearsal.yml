@@ -88,6 +88,16 @@ jobs:
           last=$(sudo nodego backup list | sed -n 1p)
           sudo nodego backup verify "$last"
           sudo nodego restore "$last" --dry-run
+          # Simulate lost configuration on the disposable VM. The restore must
+          # recover the file without changing the container or rotating keys.
+          before=$(docker inspect -f '{{.State.StartedAt}}' remnanode)
+          sudo mv /opt/remnanode/.env "$RUNNER_TEMP/save/removed-env"
+          sudo nodego restore "$last"
+          sudo cmp -s /opt/remnanode/.env "$RUNNER_TEMP/save/removed-env"
+          sudo sha256sum --status -c /etc/remnawave-setup/managed.sha256
+          sudo nodego configs selected | cmp -s - "$RUNNER_TEMP/save/before"
+          test "$before" = "$(docker inspect -f '{{.State.StartedAt}}' remnanode)"
+          sudo rm -f -- "$RUNNER_TEMP/save/removed-env"
           sudo test -f /var/log/remnawave-setup.log
           if sudo grep -qFf "$RUNNER_TEMP/key" /var/log/remnawave-setup.log; then exit 1; fi
           echo 'Rehearsal passed. No panel connected.'

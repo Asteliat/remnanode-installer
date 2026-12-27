@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
-SOURCE = (Path(__file__).resolve().parents[1] / "nodego.sh").read_text(encoding="utf-8")
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "nodego.sh").read_text(encoding="utf-8")
 BASH = os.environ.get("TEST_BASH") or (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash"))
 
 
@@ -56,6 +57,18 @@ resolvectl() { return 19; }
 ufw() { return 19; }
 getent() { return 19; }
 set_answer() { printf '%s=%s\n' "$1" "$2" >> "$ROOT/answers.log"; }
+'''
+
+PRESET_HELPERS = ["load_templates", "preset_digest", "install_preset"]
+PRESET_MOCK = r'''
+TEMPLATES_BASE=https://invalid.test
+mkdir -p "$SELFSTEAL_DIR"
+ops_lock() { :; }
+curl() {
+    printf '%s\n' "$*" >> "$ROOT/curl.args"
+    cp "$TEST_PRESETS/shop/index.html" "${@: -1}"
+}
+docker() { echo "$*" >> "$ROOT/docker.log"; }
 '''
 
 DNS_MOCK = r'''
@@ -112,7 +125,7 @@ class NodegoTests(unittest.TestCase):
         if main:
             code += SOURCE.split("# ------------------------------------------------------------------- главное\n", 1)[1].split("\nwhile true; do", 1)[0]
         with tempfile.TemporaryDirectory(prefix="nodego-test-") as tmp:
-            env = dict(os.environ, TEST_ROOT=Path(tmp).as_posix())
+            env = dict(os.environ, TEST_ROOT=Path(tmp).as_posix(), TEST_PRESETS=(ROOT / "templates").as_posix())
             result = subprocess.run([BASH, "--noprofile", "--norc", "-s", "--", *args], input=code,
                                     text=True, encoding="utf-8", errors="replace", capture_output=True, env=env, timeout=20)
         return result
@@ -387,42 +400,85 @@ rc=$?
         result = self.run_shell(["is_host_ipv4", "ask", "net_dual_enable"], accepted)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_caddy_bind_follows_public_ip_only_for_hy2_https(self):
+        self.assert_shell(["patch_caddy_bind"], r'''
+CADDYFILE=$ROOT/Caddyfile
+for PROFILE in hy2 mixed xhttp; do
+    printf '\tdefault_bind 127.0.0.1\n  bind 0.0.0.0\n  bind 0.0.0.0\n' > "$CADDYFILE"
+    for BIND_IP in 192.0.2.10 198.51.100.5 0.0.0.0; do
+        patch_caddy_bind || exit 80
+        [ "$(grep -Fxc "  bind $BIND_IP" "$CADDYFILE")" = 2 ] || exit 81
+        https=127.0.0.1
+        if [ "$PROFILE" = hy2 ]; then https=$BIND_IP; fi
+        grep -Fxq $'\t'"default_bind $https" "$CADDYFILE" || exit 82
+    done
+done
+''')
+
+    def test_hy2_status_reports_public_https_and_hy2_config(self):
+        result = self.assert_shell(["show_status", "hy_status"], r'''
+USE_SELFSTEAL=yes; PROFILE=hy2; MODE=dual; HYSTERIA=yes
+IP1=192.0.2.10; IP2=198.51.100.5; BIND_IP=$IP1; SELFSTEAL_PORT=8443
+CONFIGS_DIR=$ROOT/configs; mkdir "$CONFIGS_DIR"; touch "$CONFIGS_DIR/hy2.json"
+outbound_check() { :; }
+node_xray_version() { :; }
+configs_count() { echo 1; }
+hy_short_status() { :; }
+free() { :; }
+df() { :; }
+ss() { :; }
+show_status
+hy_status
+''')
+        self.assertIn("HTTPS 192.0.2.10:8443", result.stdout)
+        self.assertIn("hy2.json", result.stdout)
+        self.assertNotIn("127.0.0.1", result.stdout)
+
+    def test_bundled_presets_match_all_release_files_without_network(self):
+        self.assert_shell(["load_templates", "preset_digest"], PRESET_MOCK + r'''
+load_templates
+[ ! -e "$ROOT/curl.args" ] || exit 80
+for i in "${!TEMPLATE_KEYS[@]}"; do
+    key=${TEMPLATE_KEYS[$i]}
+    printf '%s|%s\n' "$key" "${TEMPLATE_DESCS[$i]}" >> "$ROOT/manifest"
+    expected=$(preset_digest "$key") || exit 81
+    printf '%s  %s\n' "$expected" "$TEST_PRESETS/$key/index.html" | sha256sum --status -c - || exit 82
+done
+grep -Ev '^#|^$' "$TEST_PRESETS/manifest.tsv" | cmp - "$ROOT/manifest"
+''')
+
+    def test_preset_rejects_bad_download_before_replacing_site(self):
+        self.assert_shell([*PRESET_HELPERS, "change_preset", "cli"], PRESET_MOCK + r'''
+mkdir "$SELFSTEAL_DIR/html"
+echo old > "$SELFSTEAL_DIR/html/index.html"
+TEMPLATE=studio
+curl() { echo corrupt > "${@: -1}"; return "$FAIL"; }
+for FAIL in 0 22; do
+    ! cli preset shop || exit 80
+    ! change_preset <<<1 || exit 81
+    grep -qx old "$SELFSTEAL_DIR/html/index.html" || exit 82
+    [ "$TEMPLATE" = studio ] && [ ! -e "$ROOT/answers.log" ] && [ ! -e "$ROOT/docker.log" ] || exit 83
+    ! compgen -G "$SELFSTEAL_DIR/.preset.*" || exit 84
+done
+''')
+
     def test_preset_copy_failure_not_reported_success(self):
-        failure = r'''
-SELFSTEAL_DIR=$ROOT/caddy
-TEMPLATES_BASE=https://invalid.test
-mkdir -p "$SELFSTEAL_DIR"
+        result = self.assert_shell([*PRESET_HELPERS, "change_preset"], PRESET_MOCK + r'''
 : > "$SELFSTEAL_DIR/html"
-load_templates() { TEMPLATE_KEYS=(shop); TEMPLATE_DESCS=("магазин керамики"); }
-curl() { printf '<html>new</html>' > "${@: -1}"; }
-docker() { return 0; }
-change_preset <<'INPUT'
-1
-INPUT
-rc=$?
-[ "$rc" -ne 0 ] || exit 80
-[ ! -e "$ROOT/answers.log" ] || exit 81
+! change_preset <<<1 || exit 80
+[ ! -e "$ROOT/answers.log" ] && [ ! -e "$ROOT/docker.log" ] || exit 81
 [ -f "$SELFSTEAL_DIR/html" ] || exit 82
-'''
-        result = self.run_shell(["change_preset"], failure)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+''')
         self.assertNotIn("OK", result.stdout)
 
-        success = r'''
-SELFSTEAL_DIR=$ROOT/caddy
-TEMPLATES_BASE=https://invalid.test
-mkdir -p "$SELFSTEAL_DIR"
-load_templates() { TEMPLATE_KEYS=(shop); TEMPLATE_DESCS=("магазин керамики"); }
-curl() { printf '<html>new</html>' > "${@: -1}"; }
-docker() { return 0; }
-change_preset <<'INPUT'
-1
-INPUT
-[ "$TEMPLATE" = shop ] || exit 80
-[ -f "$SELFSTEAL_DIR/html/index.html" ] || exit 81
-grep -qx 'TEMPLATE=shop' "$ROOT/answers.log" || exit 82
-'''
-        self.assert_shell(["change_preset"], success)
+    def test_preset_menu_publishes_verified_file(self):
+        self.assert_shell([*PRESET_HELPERS, "change_preset"], PRESET_MOCK + r'''
+change_preset <<<1 || exit 80
+[ "$TEMPLATE" = shop ] || exit 81
+cmp "$TEST_PRESETS/shop/index.html" "$SELFSTEAL_DIR/html/index.html" || exit 82
+grep -qx 'TEMPLATE=shop' "$ROOT/answers.log" || exit 83
+grep -qx 'restart selfsteal' "$ROOT/docker.log"
+''')
 
     def test_set_answer_quote_roundtrip(self):
         self.assert_shell(["env_quote", "sed_repl", "set_answer"], r'''
@@ -493,23 +549,20 @@ restore_menu <<'INPUT'
                 self.assertIn("перезаписаны из " + expected, result.stdout)
 
     def test_preset_index_is_decimal(self):
-        body = r'''
-SELFSTEAL_DIR=$ROOT/caddy
-TEMPLATES_BASE=https://invalid.test
-mkdir -p "$SELFSTEAL_DIR"
+        body = PRESET_MOCK + r'''
+fixture_digest="$(preset_digest shop)"
+preset_digest() { echo "$fixture_digest"; }
 load_templates() {
     TEMPLATE_KEYS=(); TEMPLATE_DESCS=()
     for i in 01 02 03 04 05 06 07 08 09 10 11 12; do TEMPLATE_KEYS+=("k$i"); TEMPLATE_DESCS+=("d$i"); done
 }
-curl() { printf '<html>new</html>' > "${@: -1}"; }
-docker() { return 0; }
 change_preset <<'INPUT'
 '''
         for choice, expected in (("010", "k10"), ("08", "k08")):
             with self.subTest(choice=choice):
                 tail = "\nINPUT\n[ \"$TEMPLATE\" = " + expected + " ] || exit 80\n"
                 tail += "grep -qx 'TEMPLATE=" + expected + "' \"$ROOT/answers.log\" || exit 81\n"
-                result = self.run_shell(["change_preset"], body + choice + tail)
+                result = self.run_shell([*PRESET_HELPERS, "change_preset"], body + choice + tail)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_hy_transition_failure_restores_profile_and_flags(self):
@@ -587,31 +640,21 @@ rc=$?
                     self.assertNotIn("WARN", result.stdout)
 
     def test_preset_cli_download_has_timeout(self):
-        self.assert_shell(["cli"], r'''
-SELFSTEAL_DIR=$ROOT/caddy
-TEMPLATES_BASE=https://invalid.test
-TEMPLATE_KEYS=(shop); TEMPLATE_DESCS=("магазин керамики")
-load_conf() { :; }
-load_templates() { :; }
-curl() { printf '%s\n' "$*" >> "$ROOT/curl.args"; printf '<html>new</html>' > "${@: -1}"; }
-docker() { return 0; }
-cli preset shop
-[ "$?" = 0 ] || exit 80
+        self.assert_shell([*PRESET_HELPERS, "cli"], PRESET_MOCK + r'''
+cli preset shop || exit 80
 grep -q -- '--max-time' "$ROOT/curl.args" || exit 81
 grep -q -- '--connect-timeout' "$ROOT/curl.args" || exit 82
 grep -qx 'TEMPLATE=shop' "$ROOT/answers.log" || exit 83
+cmp "$TEST_PRESETS/shop/index.html" "$SELFSTEAL_DIR/html/index.html" || exit 84
+grep -qx 'restart selfsteal' "$ROOT/docker.log"
 ''')
 
-    def test_preset_cli_rejects_unsafe_name(self):
-        self.assert_shell(["cli"], r'''
-SELFSTEAL_DIR=$ROOT/caddy
-TEMPLATES_BASE=https://invalid.test
-load_conf() { :; }
-load_templates() { :; }
-curl() { printf '%s\n' "$*" >> "$ROOT/curl.args"; return 0; }
-( cli preset ../evil ); rc=$?
-[ "$rc" = 1 ] || exit 80
-[ ! -e "$ROOT/curl.args" ] || exit 81
+    def test_preset_cli_rejects_unsafe_or_unknown_name(self):
+        self.assert_shell([*PRESET_HELPERS, "cli"], PRESET_MOCK + r'''
+for key in ../evil unknown-template '*'; do
+    ! cli preset "$key" || exit 80
+done
+[ ! -e "$ROOT/curl.args" ] && [ ! -e "$ROOT/answers.log" ] && [ ! -e "$ROOT/docker.log" ]
 ''')
 
     def test_help_lists_certsync(self):

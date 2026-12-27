@@ -2854,7 +2854,7 @@ asset_digest() {
     case "$1" in
         # start:sha
         docs/FAKEDNS.md) echo 5d8fe721d7df489653005507c9b9b4f24761589be65628d614d44a2fd520c7e9 ;;
-        nodego.sh) echo 8547cd8be981537a737ada78e1a3399403b099a31ad586b502588147ca1c43ee ;;
+        nodego.sh) echo 8d5cd1197b6bcbc6a1986f21604efa97185229a525a6637aeb8c71742bca6c55 ;;
         templates/blog/index.html) echo 0807591c7f77ca3dd540aa603c55b95c2519f21021939a166e6161dd5db00b92 ;;
         templates/dashboard/index.html) echo 0a424851378c5c4d1528e50fee5307ed9a7c66c72bd1db30ddd34656930c8564 ;;
         templates/docs/index.html) echo bf0f55c877f4b3f68270785ea3a9e18ed6e0e988c24f1b41249d99c4af229690 ;;

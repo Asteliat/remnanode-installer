@@ -34,6 +34,7 @@ jobs:
       - name: Bash syntax (bash -n)
         run: |
           set -euo pipefail
+          python3 tools/assemble.py --check
           for f in install.sh nodego.sh; do
             bash -n "$f"
             echo "$f: syntax ok"

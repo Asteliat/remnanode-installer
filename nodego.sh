@@ -38,26 +38,48 @@ TEMPLATE_KEYS=()
 TEMPLATE_DESCS=()
 NODEGO_CLI=false
 
-load_templates() { # список сайтов из templates/manifest.tsv
+load_templates() { # Список и контрольные суммы встраивает tools/assemble.py.
     TEMPLATE_KEYS=()
     TEMPLATE_DESCS=()
-    local tmp k d
-    tmp="$(mktemp)"
-    if curl -fsSL --max-time 15 "$TEMPLATES_BASE/manifest.tsv" -o "$tmp" 2>/dev/null; then
-        while IFS='|' read -r k d; do
-            k="${k%$'\r'}"
-            [ -z "$k" ] && continue
-            case "$k" in \#*) continue ;; esac
-            TEMPLATE_KEYS+=("$k")
-            TEMPLATE_DESCS+=("${d:-$k}")
-        done < "$tmp"
-    fi
-    rm -f "$tmp"
-    if [ "${#TEMPLATE_KEYS[@]}" -eq 0 ]; then
-        warn "не удалось получить список шаблонов (нет сети?)"
-        TEMPLATE_KEYS=(shop)
-        TEMPLATE_DESCS=("магазин керамики — каталог, фильтры, корзина")
-    fi
+    local k d
+    while IFS='|' read -r k d; do
+        case "$k" in ''|\#*) continue ;; esac
+        TEMPLATE_KEYS+=("$k")
+        TEMPLATE_DESCS+=("${d:-$k}")
+    done <<'MANAGER_PRESETS'
+# key|краткое описание (показывается в меню установки и в nodego)
+# Правки здесь сразу видны в установщике — код менять не нужно.
+# Каждый шаблон — самостоятельный интерактивный сайт в одном index.html:
+# без CDN, внешних шрифтов и трекеров, работает и по HTTPS, и локально.
+shop|магазин керамики — каталог, фильтры, корзина, оформление заказа
+studio|дизайн-студия — кейсы, услуги, форма заявки
+saas|SaaS-лендинг — калькулятор тарифов, FAQ, демо
+docs|документация API — поиск, примеры в табах, тёмная тема
+blog|журнал об архитектуре — статьи, теги, архив, чтение
+dashboard|аналитика — вход и дашборд: графики, таблица, экспорт CSV
+restaurant|ресторан — меню, вино, бронь столика с календарём
+travel|гид по северу — фильтры направлений, маршруты, калькулятор
+forum|форум сообщества — голоса, треды, ответы, новые темы
+hosting|VPS-провайдер — конфигуратор цены, карта регионов, деплой
+MANAGER_PRESETS
+}
+
+preset_digest() {
+    case "$1" in
+        # start:presets
+        blog) echo 0807591c7f77ca3dd540aa603c55b95c2519f21021939a166e6161dd5db00b92 ;;
+        dashboard) echo 0a424851378c5c4d1528e50fee5307ed9a7c66c72bd1db30ddd34656930c8564 ;;
+        docs) echo bf0f55c877f4b3f68270785ea3a9e18ed6e0e988c24f1b41249d99c4af229690 ;;
+        forum) echo 69ac48aa2c46511c207f1366a15bf69af1e3ac757cb95a6a8dc30c6ec1929fef ;;
+        hosting) echo 2b062b55ca6845a34d96c6a940e7214e709f5d21991c4aabaf4b7a5066503819 ;;
+        restaurant) echo 898b963d05c90686f71291ad19b8dc469220ff01288b3cf0eca95aac9a03ddba ;;
+        saas) echo 1c7df5f75bd62e0a615e698ba6654bf21d5f37f59be063c8c9d7858927e5945e ;;
+        shop) echo b663dd8ba2df03adb48a281627230edc2722de8a4c696ad63b40585d203cc4e4 ;;
+        studio) echo 147c8379a4b6a49e24efa16dd1e2c47ef6d6765c8a176835f076fe1dde196c1d ;;
+        travel) echo 7005f3b675b4846514da8678eb7c7bd06dda813eb7fc9e720149ac9e33f6c586 ;;
+        # end:presets
+        *) return 1 ;;
+    esac
 }
 
 if [ -t 1 ]; then
@@ -254,7 +276,10 @@ set_answer() { # set_answer KEY VALUE — значение переживает 
 
 patch_caddy_bind() {
     [ -f "$CADDYFILE" ] || return 0
-    sed -i -E "s|^([[:space:]]*)bind .*|\1bind ${BIND_IP:-0.0.0.0}|" "$CADDYFILE"
+    # Только в режиме hy2 Caddy сам принимает публичный HTTPS.
+    local directives=bind
+    if [ "${PROFILE:-}" = hy2 ]; then directives='bind|default_bind'; fi
+    sed -i -E "s#^([[:space:]]*($directives)[[:space:]]+).*#\1${BIND_IP:-0.0.0.0}#" "$CADDYFILE"
 }
 
 ops_lock() {
@@ -335,7 +360,9 @@ show_status() {
     say "  ${C_BLD}Порты:${C_OFF}"
     say "    панель: ${PANEL_IP:-—}   порт ноды: ${NODE_PORT:-—} (только с IP панели)"
     if [ "$USE_SELFSTEAL" = "yes" ]; then
-        say "    selfsteal: ${DOMAIN:-—} (80/443 → 127.0.0.1:${SELFSTEAL_PORT:-9443}), шаблон: ${TEMPLATE:-shop}"
+        local https_bind=127.0.0.1
+        if [ "${PROFILE:-}" = hy2 ]; then https_bind="${BIND_IP:-0.0.0.0}"; fi
+        say "    selfsteal: ${DOMAIN:-—} (HTTP ${BIND_IP:-0.0.0.0}:80, HTTPS $https_bind:${SELFSTEAL_PORT:-9443}), шаблон: ${TEMPLATE:-shop}"
     else
         say "    selfsteal: выключен"
     fi
@@ -435,6 +462,29 @@ update_now() {
     return "$rc"
 }
 
+install_preset() (
+    local key="$1" expected tmp
+    expected="$(preset_digest "$key")" || { err "В этой сборке нет такого шаблона"; exit 1; }
+    [ -d "$SELFSTEAL_DIR" ] || { err "selfsteal не установлен"; exit 1; }
+    ops_lock || exit 1
+    # До проверки файл находится вне каталога, который обслуживает Caddy.
+    tmp="$(mktemp "$SELFSTEAL_DIR/.preset.XXXXXX")" || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 "$TEMPLATES_BASE/$key/index.html" -o "$tmp"; then
+        err "Не удалось скачать шаблон «$key»"
+        exit 1
+    fi
+    if ! printf '%s  %s\n' "$expected" "$tmp" | sha256sum --status -c -; then
+        err "Контрольная сумма шаблона «$key» не совпадает. Сайт сохранён. Обновите nodego из проверенной сборки."
+        exit 1
+    fi
+    if ! mkdir -p "$SELFSTEAL_DIR/html" || ! chmod 0644 "$tmp" || ! mv -fT "$tmp" "$SELFSTEAL_DIR/html/index.html"; then
+        err "Шаблон «$key» не записан в $SELFSTEAL_DIR/html"
+        exit 1
+    fi
+    set_answer TEMPLATE "$key" || { err "Шаблон записан, но ключ TEMPLATE не сохранён. Проверьте $ANSWERS"; exit 1; }
+)
+
 change_preset() {
     hdr "Сайт-заглушка"
     if [ ! -d "$SELFSTEAL_DIR" ]; then
@@ -442,7 +492,7 @@ change_preset() {
         pause; return
     fi
     load_templates
-    local i choice key tmp cur
+    local i choice key cur
     say "  ${C_BLD}Доступные сайты (введите номер):${C_OFF}"
     for i in "${!TEMPLATE_KEYS[@]}"; do
         cur=""
@@ -462,35 +512,15 @@ change_preset() {
         pause; return
     fi
     key="${TEMPLATE_KEYS[$((choice-1))]}"
-    if ! [[ "$key" =~ ^[A-Za-z0-9_-]+$ ]]; then
-        err "недопустимое имя шаблона: '$key'"
-        pause; return 1
-    fi
-
-    tmp="$(mktemp)"
-    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 "$TEMPLATES_BASE/$key/index.html" -o "$tmp"; then
-        if ! mkdir -p "$SELFSTEAL_DIR/html" || ! cp "$tmp" "$SELFSTEAL_DIR/html/index.html"; then
-            rm -f "$tmp"
-            err "шаблон «$key» не записан в $SELFSTEAL_DIR/html"
-            pause; return 1
+    install_preset "$key" || { pause; return 1; }
+    TEMPLATE="$key"
+    ok "шаблон «$key» установлен (текущий: $TEMPLATE)"
+    if confirm "перезапустить Caddy, чтобы применить?" "y"; then
+        if docker restart selfsteal >/dev/null 2>&1; then
+            ok "Caddy перезапущен"
+        else
+            warn "Caddy не перезапустился"
         fi
-        rm -f "$tmp"
-        if ! set_answer TEMPLATE "$key"; then
-            err "шаблон «$key» записан, но ключ TEMPLATE не сохранён — проверьте $ANSWERS"
-            pause; return 1
-        fi
-        TEMPLATE="$key"
-        ok "шаблон «$key» установлен (текущий: $TEMPLATE)"
-        if confirm "перезапустить Caddy, чтобы применить?" "y"; then
-            if docker restart selfsteal >/dev/null 2>&1; then
-                ok "Caddy перезапущен"
-            else
-                warn "Caddy не перезапустился"
-            fi
-        fi
-    else
-        rm -f "$tmp"
-        err "не удалось скачать шаблон «$key» (нет сети?)"
     fi
     pause
 }
@@ -1058,9 +1088,14 @@ hy_status() {
     hy_short_status
     say ""
     say "  домен:          ${DOMAIN:-—}"
-    say "  Reality target: 127.0.0.1:${SELFSTEAL_PORT:-9443}"
-    if [ -f "$CONFIGS_DIR/hysteria2.json" ]; then
-        say "  конфиг:         $CONFIGS_DIR/hysteria2.json (есть)"
+    local config="$CONFIGS_DIR/hysteria2.json"
+    if [ "${PROFILE:-}" = hy2 ]; then
+        config="$CONFIGS_DIR/hy2.json"
+    else
+        say "  Reality target: 127.0.0.1:${SELFSTEAL_PORT:-9443}"
+    fi
+    if [ -f "$config" ]; then
+        say "  конфиг:         $config (есть)"
     else
         say "  конфиг:         нет — включите Hysteria2 (пункт 2)"
     fi
@@ -1382,30 +1417,14 @@ cli() {
             ;;
         preset)
             load_conf
-            load_templates
-            if [ $# -lt 2 ]; then
+            if [ $# -ne 2 ]; then
+                load_templates
                 err "укажите имя шаблона: ${TEMPLATE_KEYS[*]}"
-                exit 1
+                return 1
             fi
-            if ! [[ "$2" =~ ^[A-Za-z0-9_-]+$ ]]; then
-                err "недопустимое имя шаблона: '$2'"
-                exit 1
-            fi
-            local tmp
-            tmp="$(mktemp)" || return 1
-            if curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 "$TEMPLATES_BASE/$2/index.html" -o "$tmp"; then
-                if ! mkdir -p "$SELFSTEAL_DIR/html" || ! cp "$tmp" "$SELFSTEAL_DIR/html/index.html"; then
-                    rm -f "$tmp"; err "шаблон не записан"; return 1
-                fi
-                rm -f "$tmp"
-                set_answer TEMPLATE "$2" || return 1
-                docker restart selfsteal >/dev/null 2>&1 || { err "Caddy не перезапущен"; return 1; }
-                ok "шаблон «$2» применён"
-            else
-                rm -f "$tmp"
-                err "не удалось скачать шаблон «$2»"
-                exit 1
-            fi
+            install_preset "$2" || return 1
+            docker restart selfsteal >/dev/null 2>&1 || { err "Caddy не перезапущен"; return 1; }
+            ok "шаблон «$2» применён"
             ;;
         -h|--help|help)
             say "nodego — меню управления Remnawave Node"

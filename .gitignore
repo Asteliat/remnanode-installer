@@ -7,3 +7,15 @@ buildtmp/
 .verify-head/
 shellcheck.out
 dbg.*
+
+# Приватные локальные экспорты и тестовые копии
+.env
+*.key
+*.pem
+*.tar.gz
+*.zip
+/trial.json
+/server.json
+/client*.json
+/private/
+/configs/

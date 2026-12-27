@@ -39,7 +39,9 @@ def scripts():
                             module(name).rstrip("\n"))
     manifest = (ROOT / "templates/manifest.tsv").read_text(encoding="utf-8").strip()
     installer = replace(installer, "<<'PRESETS'\n", "\nPRESETS\n", manifest)
-    assets = {"nodego.sh": manager.encode(), DOCS: (ROOT / DOCS).read_bytes()}
+    manager = replace(manager, "<<'MANAGER_PRESETS'\n", "\nMANAGER_PRESETS\n", manifest)
+    assets = {DOCS: (ROOT / DOCS).read_bytes()}
+    presets = {}
     for line in manifest.splitlines():
         if line and not line.startswith("#"):
             key = line.split("|")[0]
@@ -47,6 +49,10 @@ def scripts():
                 raise ValueError(key)
             path = f"templates/{key}/index.html"
             assets[path] = (ROOT / path).read_bytes()
+            presets[key] = hashlib.sha256(assets[path]).hexdigest()
+    entries = "".join(f"        {k}) echo {v} ;;\n" for k, v in sorted(presets.items()))
+    manager = replace(manager, "        # start:presets\n", "        # end:presets", entries)
+    assets["nodego.sh"] = manager.encode()
     sums = "".join(f"        {name}) echo {hashlib.sha256(data).hexdigest()} ;;\n"
                    for name, data in sorted(assets.items()))
     installer = replace(installer, "        # start:sha\n", "        # end:sha", sums)
