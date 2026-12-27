@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-VERSION="1.5.0-dev"
+VERSION="2.0.0-rc.1"
 
 REPO_OWNER="Asteliat"
 REPO_NAME="remnanode-installer"
@@ -17,8 +17,8 @@ SELFSTEAL_DIR="/opt/selfsteal"
 STATE_DIR="/etc/remnawave-setup"
 ANSWERS_FILE="$STATE_DIR/answers.env"
 LOG_FILE="/var/log/remnawave-setup.log"
-NODE_IMAGE="remnawave/node:latest"
-CADDY_IMAGE="caddy:2-alpine"
+NODE_IMAGE="remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69"
+CADDY_IMAGE="caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 SWAP_SIZE="${SWAP_SIZE:-auto}"      # auto | off | 512M | 2G
 
 # ------------------------------------------------------------------ defaults
@@ -316,7 +316,7 @@ is_domain() { [[ "${1:-}" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a
 # до записи: иначе повторный запуск и nodego падают на нечитаемом файле.
 secret_key_valid() {
     case "${1:-}" in
-        ''|*"'"*|*$'\n'*|*'"'*|*[\\]*|*' '*|*'#'*|*'$'*) return 1 ;;
+        ''|*"'"*|*[[:space:]]*|*'"'*|*[\\]*|*' '*|*'#'*|*'$'*) return 1 ;;
     esac
     return 0
 }
@@ -1521,7 +1521,7 @@ plan_tuning() {
     TUNE_CHANGES=()
     TUNE_BEFORE=()
     case "$TUNING" in
-        system) note "Ядро, очереди, swap и журналы ОС сохраняются."; return 0 ;;
+        system) note "Сохраняются параметры ядра, сетевые очереди и системный журнал."; return 0 ;;
         auto) groups=buffers,bbr,mtu,conntrack ;;
         manual:*) groups="${TUNING#manual:}" ;;
         *) die "Режим --tuning system или auto. Для ручного выбора используйте --tune." ;;
@@ -1584,7 +1584,7 @@ apply_tuning() {
 begin_snapshot() {
     local item
     umask 077
-    OPS_DIR="$(mktemp -d "$STATE_DIR/.pending.XXXXXXXX")"
+    OPS_DIR="$(mktemp -d /etc/.remnanode-txn.XXXXXXXX)"
     mkdir -p "$NODE_DIR" "$OPS_DIR/old"
     for item in answers.env alerts.env net.env net.owned configs tuning.conf; do
         if [ -e "$STATE_DIR/$item" ]; then cp -a "$STATE_DIR/$item" "$OPS_DIR/old/"; fi
@@ -1607,7 +1607,7 @@ end_operation() {
     if [ -d "$ASSET_DIR" ]; then rm -rf -- "$ASSET_DIR"; fi
     if [ "$INSTALL_OK" = true ] && [ "$rc" -eq 0 ]; then
         rm -f "$OPS_DIR/incomplete"
-        mv "$OPS_DIR" "$STATE_DIR/../.remnanode-last-${OPS_DIR##*.}"
+        mv "$OPS_DIR" "/etc/.remnanode-last-${OPS_DIR##*.}" || warn "Снимок остался в $OPS_DIR"
         exit 0
     fi
     warn "Сбой. Снимок для проверки сохранён в $OPS_DIR"
@@ -1701,23 +1701,46 @@ start_image() (
         node_ready && [ "$(docker inspect --format '{{.Image}}' remnanode)" = "$1" ]
 )
 
+managed=false
+if grep -qE '^    image: remnawave/node@sha256:[0-9a-f]{64} # managed-node-image$' docker-compose.yml 2>/dev/null; then managed=true; fi
+pin_current() {
+    local ref="$1" digest tmp
+    [ "$managed" = true ] || return 0
+    digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" |
+        grep -E '^remnawave/node@sha256:[a-f0-9]{64}$' | sed -n '1p')" || return 1
+    [ -n "$digest" ] || return 1
+    tmp="$(mktemp "$DIR/.pin.XXXXXXXX")" || return 1
+    sed -E "s|^    image: remnawave/node@sha256:[0-9a-f]{64} # managed-node-image$|    image: $digest # managed-node-image|" \
+        docker-compose.yml > "$tmp" && docker compose -f "$tmp" config -q && mv -fT "$tmp" docker-compose.yml
+}
 if [ "${1:-}" = rollback ]; then
     say "Возвращаю предыдущий образ"
-    if start_image "$TARGET"; then
+    if start_image "$TARGET" && pin_current "$TARGET"; then
         say "Предыдущий образ запущен. Перед обновлением проверьте тег в Compose и расписание."
         exit 0
     fi
 else
     say "== pull =="
-    docker compose pull -q remnanode >>"$LOG" 2>&1 || { say "pull не удался — обновление пропущено"; exit 1; }
-    NEW_REF="$(docker compose config --images remnanode 2>/dev/null || true)"
+    if [ "$managed" = true ]; then
+        docker pull remnawave/node:latest >>"$LOG" 2>&1 || { say "Ошибка загрузки, нода оставлена как есть"; exit 1; }
+        NEW_REF=remnawave/node:latest
+    else
+        docker compose pull -q remnanode >>"$LOG" 2>&1 || { say "pull не удался — обновление пропущено"; exit 1; }
+        NEW_REF="$(docker compose config --images remnanode 2>/dev/null || true)"
+    fi
     if [ -n "$NEW_REF" ] && [ "$(docker image inspect -f '{{.Id}}' "$NEW_REF" 2>/dev/null)" = "$OLD_ID" ]; then
         say "Образ не изменился. Предыдущий образ сохранён."
         exit 0
     fi
     # Отдельный тег удерживает старый образ до проверки результата.
     docker tag "$OLD_ID" remnawave/node:rollback >>"$LOG" 2>&1 || exit 1
-    if docker compose up -d --pull never remnanode >>"$LOG" 2>&1 && node_ready; then
+    if [ "$managed" = true ]; then
+        image_id="$(docker image inspect -f '{{.Id}}' "$NEW_REF")" || exit 1
+        if start_image "$image_id" && pin_current "$image_id"; then
+            say "Обновление проверено. В Compose закреплён новый образ."
+            exit 0
+        fi
+    elif docker compose up -d --pull never remnanode >>"$LOG" 2>&1 && node_ready; then
         say "== ok (контейнер и API) =="
         exit 0
     fi
@@ -2777,6 +2800,18 @@ CONFIGS_EOF
 asset_digest() {
     case "$1" in
         # start:sha
+        docs/FAKEDNS.md) echo 5d8fe721d7df489653005507c9b9b4f24761589be65628d614d44a2fd520c7e9 ;;
+        nodego.sh) echo 4ad47d0539f417127e3c09a90daf68fb5468d44a9bea187d023b4162f1b67b82 ;;
+        templates/blog/index.html) echo 0807591c7f77ca3dd540aa603c55b95c2519f21021939a166e6161dd5db00b92 ;;
+        templates/dashboard/index.html) echo 0a424851378c5c4d1528e50fee5307ed9a7c66c72bd1db30ddd34656930c8564 ;;
+        templates/docs/index.html) echo bf0f55c877f4b3f68270785ea3a9e18ed6e0e988c24f1b41249d99c4af229690 ;;
+        templates/forum/index.html) echo 69ac48aa2c46511c207f1366a15bf69af1e3ac757cb95a6a8dc30c6ec1929fef ;;
+        templates/hosting/index.html) echo 2b062b55ca6845a34d96c6a940e7214e709f5d21991c4aabaf4b7a5066503819 ;;
+        templates/restaurant/index.html) echo 898b963d05c90686f71291ad19b8dc469220ff01288b3cf0eca95aac9a03ddba ;;
+        templates/saas/index.html) echo 1c7df5f75bd62e0a615e698ba6654bf21d5f37f59be063c8c9d7858927e5945e ;;
+        templates/shop/index.html) echo b663dd8ba2df03adb48a281627230edc2722de8a4c696ad63b40585d203cc4e4 ;;
+        templates/studio/index.html) echo 147c8379a4b6a49e24efa16dd1e2c47ef6d6765c8a176835f076fe1dde196c1d ;;
+        templates/travel/index.html) echo 7005f3b675b4846514da8678eb7c7bd06dda813eb7fc9e720149ac9e33f6c586 ;;
         # end:sha
         *) return 1 ;;
     esac
@@ -2796,6 +2831,13 @@ stage_asset() {
 prepare_assets() {
     ASSET_DIR="$(mktemp -d)"
     trap 'rm -rf -- "$ASSET_DIR"' EXIT
+    if [ -f "$SCRIPT_DIR/install.sh" ] && [ -f "${BASH_SOURCE[0]}" ] && [ "$SCRIPT_DIR/install.sh" -ef "${BASH_SOURCE[0]}" ]; then
+        cp -- "$SCRIPT_DIR/install.sh" "$ASSET_DIR/install.sh"
+    else
+        # A script read from /dev/fd cannot be safely re-opened. Disable swap
+        # management for this mode, rather than downloading a script as root.
+        printf '%s\n' '#!/bin/bash' 'echo "Для swap запустите install.sh --swap-only из полного архива" >&2' 'exit 1' > "$ASSET_DIR/install.sh"
+    fi
     stage_asset nodego.sh
     stage_asset docs/FAKEDNS.md
     if [ "$MANAGER_ONLY" = false ] && [ "$USE_SELFSTEAL" = yes ] && [ ! -f "$SELFSTEAL_DIR/Caddyfile" ]; then
@@ -2816,6 +2858,8 @@ install_manager() {
         mv -fT "/usr/local/sbin/rw-$name.sh.next" "/usr/local/sbin/rw-$name.sh"
     done
     install -m 0644 "$ASSET_DIR/docs/FAKEDNS.md" /usr/local/share/remnanode/FAKEDNS.md
+    # The local swap subcommand uses exactly this version of the installer.
+    install -m 0755 "$ASSET_DIR/install.sh" /usr/local/share/remnanode/swap.sh
     install -m 0755 "$ASSET_DIR/nodego.sh" /usr/local/bin/nodego.next
     mv -fT /usr/local/bin/nodego.next /usr/local/bin/nodego
     declare -f check_port_owner check_api_firewall hy2_ufw_status hy2_ufw_enable hy2_ufw_disable > /usr/local/sbin/rw-ufw.sh
@@ -2937,9 +2981,13 @@ if [ "$DRY_RUN" = false ] || [ -n "$SECRET_KEY" ]; then
     if [ -z "$SECRET_KEY" ]; then
         [ "$ASSUME_YES" = false ] || die "Для --yes нужен --secret-key-file"
         note "Скопируйте SECRET_KEY из формы этой ноды. При вставке символы не видны."
-        read -rs -p "SECRET_KEY " SECRET_KEY || die "Ввод завершён"
-        SECRET_KEY="${SECRET_KEY%$'\r'}"
-        echo
+        while :; do
+            read -rs -p "SECRET_KEY " SECRET_KEY || die "Ввод завершён"
+            SECRET_KEY="${SECRET_KEY%$'\r'}"
+            echo
+            secret_key_valid "$SECRET_KEY" && break
+            warn "Проверьте ключ из панели и вставьте снова."
+        done
     fi
     secret_key_valid "$SECRET_KEY" || die "Проверьте ключ из панели. Не добавляйте кавычки и пробелы."
     ok "Ключ ноды принят"
@@ -3168,7 +3216,18 @@ if [ "$USE_SELFSTEAL" = yes ]; then say "  Сайт  $DOMAIN · TCP 80 и HTTPS 
 say "  Два IP  $DUAL_IP · AdGuard  $USE_DNS · Telegram  $ALERTS · расписание обновлений  $AUTO_UPDATE"
 say "  Тюнинг  $TUNING · обновление пакетов ОС  $UPGRADE_SYSTEM"
 if [ "$SKIP_FIREWALL" = true ]; then warn "UFW пропущен. Ограничьте порт API адресом панели самостоятельно."; else note "Проверим SSH и настроим UFW для выбранных портов."; fi
-if [ "$SCHEMA" != 2 ] && [ -d "$STATE_DIR/configs" ] && [ -z "$PROFILE_FROM" ]; then
+if [ -e "$NODE_DIR/.env" ] || [ -e "$NODE_DIR/docker-compose.yml" ]; then
+    if [ ! -s "$NODE_DIR/.env" ] || [ ! -s "$NODE_DIR/docker-compose.yml" ] || [ ! -s "$ANSWERS_FILE" ]; then
+        die "Неполная или сторонняя нода. Сначала сохраните и сверьте .env, Compose и ответы."
+    fi
+    if [ -f "$STATE_DIR/managed.sha256" ] && ! sha256sum --status -c "$STATE_DIR/managed.sha256"; then
+        die "Обнаружена ручная правка .env ноды. Сверьте её с answers.env до применения."
+    fi
+    if [ "$SCHEMA" = 2 ] && [ ! -f "$STATE_DIR/configs/.active" ] && [ -z "$PROFILE_FROM" ]; then
+        die "Отсутствуют метаданные профиля. Укажите --profile-from с проверенным экспортом."
+    fi
+fi
+if [ "$SCHEMA" != 2 ] && { [ -d "$STATE_DIR/configs" ] || [ -e "$NODE_DIR/.env" ]; } && [ -z "$PROFILE_FROM" ]; then
     die "Для перехода с прежней версии нужен экспорт активного Config Profile через --profile-from. Обновить только меню можно с --manager-only."
 fi
 if [ -n "$PROFILE_FROM" ]; then
@@ -3382,7 +3441,7 @@ services:
   remnanode:
     container_name: remnanode
     hostname: remnanode
-    image: $NODE_IMAGE
+    image: $NODE_IMAGE # managed-node-image
     restart: always
     network_mode: host
     # даём Xray время корректно закрыть сессии при stop/restart
@@ -4080,6 +4139,8 @@ if [ "$USE_SELFSTEAL" = yes ]; then
 fi
 /usr/local/sbin/rw-backup.sh create >/dev/null || die "Первая полная копия не создана"
 /usr/local/sbin/rw-healthcheck.sh --report || warn "Проверьте nodego doctor"
+sha256sum "$NODE_DIR/.env" > "$STATE_DIR/managed.sha256"
+chmod 600 "$STATE_DIR/managed.sha256"
 INSTALL_OK=true
 hdr "Нода и профиль подготовлены локально"
 say "  1. В Remnawave откройте Config Profiles и создайте отдельный профиль для теста."

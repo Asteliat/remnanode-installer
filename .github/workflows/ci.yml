@@ -313,7 +313,7 @@ jobs:
             docker run --rm --entrypoint sh \
               -v "/tmp/$state/configs:/configs:ro" \
               -v /tmp/ci-cert:/etc/remnanode/cert:ro \
-              remnawave/node:latest -ec '
+              remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69 -ec '
                 binary=$(command -v xray || true)
                 [ -n "$binary" ] || binary=/usr/local/bin/xray
                 for config in /configs/*.json; do
@@ -371,7 +371,7 @@ jobs:
       - name: Проверка Docker Compose и Caddy настоящими валидаторами
         run: |
           set -euo pipefail
-          export NODE_IMAGE=remnawave/node:latest CADDY_IMAGE=caddy:2-alpine
+          export NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69 CADDY_IMAGE=caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
           export DOMAIN=node.example.com SELFSTEAL_PORT=9443
           printf 'NODE_PORT=2222\nSECRET_KEY=ci-placeholder-not-a-secret\nSELF_STEAL_DOMAIN=node.example.com\nSELF_STEAL_PORT=9443\n' > /tmp/.env
           docker compose -f /tmp/node.yml config --quiet
@@ -380,5 +380,5 @@ jobs:
           docker run --rm \
             -e SELF_STEAL_DOMAIN=node.example.com -e SELF_STEAL_PORT=9443 \
             -v /tmp/Caddyfile:/etc/caddy/Caddyfile:ro \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
