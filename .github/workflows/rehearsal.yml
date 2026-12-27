@@ -61,17 +61,33 @@ jobs:
           sudo nodego configs selected > "$RUNNER_TEMP/save/before"
           sudo nodego backup list | grep -q 'remnawave-'
           sudo test -x /usr/local/sbin/rw-node-update.sh
-          ! systemctl is-enabled --quiet rw-node-update.timer
+          if systemctl is-enabled --quiet rw-node-update.timer; then exit 1; fi
           test ! -f /etc/systemd/system/rw-secondary-ip.service
           before=$(docker inspect -f '{{.State.StartedAt}}' remnanode)
-          sudo bash install.sh "${args[@]}"
+          sudo sha256sum /etc/remnawave-setup/answers.env /opt/remnanode/{.env,docker-compose.yml} > "$RUNNER_TEMP/save/state"
+          sudo bash install.sh --yes | tee "$RUNNER_TEMP/save/rerun"
+          grep -q 'Изменений нет' "$RUNNER_TEMP/save/rerun"
+          sudo sha256sum --status -c "$RUNNER_TEMP/save/state"
           sudo nodego configs selected | cmp -s - "$RUNNER_TEMP/save/before"
           test "$before" = "$(docker inspect -f '{{.State.StartedAt}}' remnanode)"
+          # A new API port has started, then the operation fails. Restore the
+          # running image, API listener, files and profile on this VM.
+          sed '/^ok "Нода запущена,/a die "RC_ROLLBACK_TEST"' install.sh > failed-upgrade.sh
+          if sudo bash failed-upgrade.sh --yes --node-port 19415 --skip-netcheck > "$RUNNER_TEMP/save/failure" 2>&1; then
+            echo 'Expected forced failure'
+            exit 1
+          fi
+          grep -q RC_ROLLBACK_TEST "$RUNNER_TEMP/save/failure"
+          sudo sha256sum --status -c "$RUNNER_TEMP/save/state"
+          sudo nodego configs selected | cmp -s - "$RUNNER_TEMP/save/before"
+          test "$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:19413/)" = 404
+          test -z "$(ss -lntH 'sport = :19415')"
           sudo bash install.sh --manager-only --yes
           sudo nodego fakedns | grep 'FakeDNS' >/dev/null
           sudo nodego doctor --json | python3 -c 'import json,sys; assert json.load(sys.stdin)'
           last=$(sudo nodego backup list | sed -n 1p)
           sudo nodego backup verify "$last"
           sudo nodego restore "$last" --dry-run
-          ! sudo grep -qFf "$RUNNER_TEMP/key" /var/log/remnawave-setup.log
+          sudo test -f /var/log/remnawave-setup.log
+          if sudo grep -qFf "$RUNNER_TEMP/key" /var/log/remnawave-setup.log; then exit 1; fi
           echo 'Rehearsal passed. No panel connected.'

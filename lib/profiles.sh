@@ -175,7 +175,7 @@ def new_tag(used):
 
 def new_config():
     return {
-        "log": {"loglevel": "warning", "access": "none", "dnsLog": False, "maskAddress": "half"},
+        "log": {"loglevel": "warning", "access": "none", "dnsLog": False, "maskAddress": "full"},
         "inbounds": [],
         "outbounds": [{"tag": "DIRECT", "protocol": "freedom"},
                       {"tag": "BLOCK", "protocol": "blackhole"}],
@@ -190,14 +190,14 @@ def new_inbound(kind, used):
     inbound = {"tag": new_tag(used), "port": port, "listen": "0.0.0.0",
                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}}
     if kind == "hy2":
-        inbound["sniffing"]["routeOnly"] = True
+        inbound["sniffing"].update(routeOnly=True, metadataOnly=False, destOverride=[])
         inbound.update(protocol="hysteria", settings={"clients": [], "version": 2},
                        streamSettings={"network": "hysteria", "security": "tls",
                                        "tlsSettings": {"alpn": ["h3"], "serverName": domain,
                                                        "certificates": [cert]},
                                        "hysteriaSettings": {"version": 2, "udpIdleTimeout": 60}})
     else:
-        stream = {"network": kind, "security": "reality",
+        stream = {"network": ("raw" if mode and kind == "tcp" else kind), "security": "reality",
                   "realitySettings": {"show": False, "xver": 0, "target": target,
                                       "serverNames": names, **reality_identity()}}
         if kind == "xhttp":
@@ -304,11 +304,12 @@ def selected(previous, source):
         require(set(items).intersection(networks[mode]), "В экспорте нет входов выбранного режима.")
         # При повторном импорте того же файла сохраняем добавленный ранее вход.
         # Не переносим входы между разными источниками.
-        if ".active" in previous and files[mode] in previous:
+        if ".active" in previous:
             prior = decode(previous[".active"])
-            if prior.get("source") == imported and prior.get("mode") == mode and (
-                    prior.get("sha256") == hashlib.sha256(previous[files[mode]]).hexdigest()):
-                active = inspect_config(decode(previous[files[mode]]), mode)
+            if prior.get("source") == imported:
+                existing, marker = current(previous)
+                active = inspect_config(existing, marker["mode"])
+                active.update(marker["parked"])
                 parked = {k: v for k, v in active.items() if k not in items}
     elif previous:
         require(".active" in previous, "Неизвестно, какой профиль назначен в панели. " + source_hint)

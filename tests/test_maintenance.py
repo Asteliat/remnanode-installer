@@ -58,8 +58,11 @@ class ArchiveTests(unittest.TestCase):
         env.write_text("changed")
         self.invoke("restore", legacy, "--dry-run")
         self.assertEqual(env.read_text(), "changed")
+        self.assertFalse((self.state / "managed.sha256").exists())
         self.invoke("restore", legacy)
         self.assertIn("secret-value", env.read_text())
+        self.assertEqual((self.state / "managed.sha256").read_text(),
+                         f"{hashlib.sha256(env.read_bytes()).hexdigest()}  {env}\n")
         self.assertTrue(list(self.folder.glob("before-restore-*/opt/remnanode/.env")))
         for i in range(12):
             shutil.copy(archive, self.folder / f"remnawave-{i}.tar.gz")

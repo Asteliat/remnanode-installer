@@ -69,7 +69,7 @@ class Profiles(unittest.TestCase):
 
     def test_selected_roundtrip(self):
         cases = {"xhttp": ["xhttp"], "mixed": ["hysteria", "xhttp"], "hy2": ["hysteria"],
-                 "grpc": ["grpc"], "tcp": ["tcp"]}
+                 "grpc": ["grpc"], "tcp": ["raw"]}
         for mode, networks in cases.items():
             with self.subTest(mode=mode):
                 self.configure(mode, site="no" if mode == "hy2" else "yes")
@@ -87,9 +87,11 @@ class Profiles(unittest.TestCase):
                 self.assertNotIn("fakedns", cfg)
                 self.assertFalse(cfg["log"]["dnsLog"])
                 self.assertEqual(cfg["log"]["access"], "none")
+                self.assertEqual(cfg["log"]["maskAddress"], "full")
                 for item in cfg["inbounds"]:
                     if item["protocol"] == "hysteria":
                         self.assertTrue(item["sniffing"]["routeOnly"])
+                        self.assertEqual(item["sniffing"]["destOverride"], [])
                         self.assertEqual(item["streamSettings"]["tlsSettings"]["serverName"], "node.example.com")
                     else:
                         reality = item["streamSettings"]["realitySettings"]
@@ -139,6 +141,11 @@ class Profiles(unittest.TestCase):
         previous = self.snapshot()
         self.run_cmd("generate", "--from", "source.json")
         self.assertEqual(self.snapshot(), previous)
+        first = self.run_cmd("show", "selected")
+        for mode in ("xhttp", "mixed"):
+            self.configure(mode)
+            self.run_cmd("generate", "--from", "source.json")
+        self.assertEqual(self.run_cmd("show", "selected"), first)
 
     def test_toggle_only_changes_selected_inbounds(self):
         xhttp, = self.generate("xhttp")

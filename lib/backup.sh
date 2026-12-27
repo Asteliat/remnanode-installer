@@ -214,6 +214,14 @@ def restore(archive, apply):
                     print("перенести в предыдущую копию", name)
                     obsolete.append(name)
         changes.extend(obsolete)
+        # A digest from a different host cannot describe this machine. Rebuild
+        # the local integrity check from the already verified file.
+        if NODE + ".env" in changes:
+            marker = STATE + "managed.sha256"
+            target = stage / marker
+            target.write_bytes(f"{files[NODE + '.env']}  {ROOT / NODE / '.env'}\n".encode())
+            changes.append(marker)
+            print("пересчитать локально", marker)
         print("Проверено", datetime.now().isoformat(timespec="seconds"))
         print("Используйте только доверенную копию. Сеть, снимок DNS, таймеры, образы и панель сверяются отдельно.")
         if not apply or not changes:

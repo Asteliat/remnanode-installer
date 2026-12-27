@@ -47,6 +47,8 @@ TG_CHAT="${TG_CHAT:-}"
 
 ASSUME_YES=false
 SKIP_FIREWALL=false
+USE_UFW=yes
+REPAIR=false
 SKIP_NETCHECK=false
 UPGRADE_SYSTEM=false
 SWAP_ONLY=false
@@ -54,6 +56,7 @@ DRY_RUN=false
 MANAGER_ONLY=false
 ADVANCED=false
 LOG_ACTIVE=false
+ASSET_DIR=""
 PROFILE=""
 PROFILE_FROM=""
 CERT_DIR=""
@@ -72,7 +75,7 @@ load_answers() {
         key="${row%%=*}"
         raw="${row#*=}"
         case "$key" in
-            SCHEMA|PROFILE|PANEL_IP|PANEL_PORT|NODE_PORT|SECRET_KEY|CONNECT_PORT|HYSTERIA|USE_SELFSTEAL|DOMAIN|SELFSTEAL_PORT|TEMPLATE|DUAL_IP|IP1|IP2|USE_DNS|AUTO_UPDATE|SWAP_SIZE|ALERTS|TG_TOKEN|TG_CHAT|CERT_DIR|CERT_SOURCE|XHTTP_PORT|GRPC_PORT|TCP_PORT) ;;
+            SCHEMA|PROFILE|PANEL_IP|PANEL_PORT|NODE_PORT|SECRET_KEY|CONNECT_PORT|HYSTERIA|USE_SELFSTEAL|DOMAIN|SELFSTEAL_PORT|TEMPLATE|DUAL_IP|IP1|IP2|USE_DNS|AUTO_UPDATE|SWAP_SIZE|ALERTS|TG_TOKEN|TG_CHAT|CERT_DIR|CERT_SOURCE|XHTTP_PORT|GRPC_PORT|TCP_PORT|USE_UFW) ;;
             *) continue ;;
         esac
         case "$raw" in
@@ -92,7 +95,12 @@ RECONFIGURE=false
 for _arg in "$@"; do
     case "$_arg" in --reconfigure) RECONFIGURE=true ;; esac
 done
-if [ -f "$ANSWERS_FILE" ] && [ -r "$ANSWERS_FILE" ]; then load_answers; fi
+INITIAL_STATE=""
+if [ -f "$ANSWERS_FILE" ] && [ -r "$ANSWERS_FILE" ]; then
+    INITIAL_STATE="$(sha256sum "$ANSWERS_FILE")"
+    load_answers
+fi
+if [ "$USE_UFW" = no ]; then SKIP_FIREWALL=true; fi
 unset _arg
 
 # --------------------------------------------------------------------- args
@@ -114,6 +122,7 @@ Remnawave Node + Caddy selfsteal — установщик
   --secret-key-file FILE Прочитать ключ из защищённого файла, без вывода в терминал
   --dry-run              Показать план без изменений, ключ не требуется
   --manager-only         Обновить только инструменты управления существующей ноды
+  --repair               Повторить установку даже при неизменных параметрах
   --advanced             Дополнительные вопросы о портах, DNS, сайте и расписании
   --tuning system|auto   Сохранить ОС или применить рекомендации для выделенного VPS
   --tune LIST            Вручную выбрать buffers,bbr,fq,mtu,conntrack через запятую
@@ -124,15 +133,13 @@ Remnawave Node + Caddy selfsteal — установщик
   --panel-ip IP          IP панели Remnawave (порт ноды откроется только ему)
   --panel-port PORT      необязательно: проверить доступность веб-порта панели
                          (нода к панели не подключается — только панель к ноде)
-  --secret-key KEY       SECRET_KEY из панели
-  --connect-port PORT    ОДИН порт для подключения клиентов (по умолчанию 443):
-                         на нём работают xHTTP, gRPC и TCP
-  --hysteria yes|no      Hysteria2 (UDP на порту подключения, по умолчанию yes
-                         при включённом selfsteal)
+  --secret-key KEY       устаревший способ, используйте скрытый ввод или --secret-key-file
+  --connect-port PORT    номер порта для выбранного режима, обычно 443
+  --hysteria yes|no      совместимость со старой командой. Для новых установок выбирайте --profile
   --no-hysteria          не включать Hysteria2
   --selfsteal yes|no     разворачивать сайт-заглушку
   --no-selfsteal         не разворачивать сайт-заглушку (то же, что --selfsteal no)
-  --domain DOMAIN        домен для selfsteal
+  --domain DOMAIN        ваш домен для сайта или сертификата Hysteria2
   --selfsteal-port PORT  внутренний порт Caddy (9443)
   --template NAME        сайт-заглушка: shop (по умолчанию), studio, saas, docs,
                          blog, dashboard, restaurant, travel, forum, hosting
@@ -141,9 +148,9 @@ Remnawave Node + Caddy selfsteal — установщик
   --ip1 IP               IP для входа (по умолчанию — автоопределённый IP сервера;
                          можно указать докупленный адрес)
   --ip2 IP               IP для выхода в интернет (для схемы с двумя IP)
-  --dns yes|no           DNS-фильтр AdGuard (по умолчанию yes)
+  --dns yes|no           DNS-фильтр AdGuard (на новой ноде выключен)
   --no-dns               без DNS-фильтра AdGuard (то же, что --dns no)
-  --autoupdate yes|no    автообновление ноды (по умолчанию yes)
+  --autoupdate yes|no    автоматические обновления (на новой ноде выключены)
   --no-autoupdate        без автообновления ноды (то же, что --autoupdate no)
   --alerts yes|no        алерты в Telegram (плюс --tg-token и --tg-chat)
   --no-alerts            без алертов в Telegram (то же, что --alerts no)
@@ -152,8 +159,9 @@ Remnawave Node + Caddy selfsteal — установщик
                          пересоздать и выйти; docker, Caddy, конфиги и
                          firewall не трогает (для уже установленной ноды)
   --upgrade-system       обновить все пакеты ОС (может перезапустить чужие службы)
-  --skip-tuning          не трогать sysctl/swap/лимиты
-  --skip-firewall        не настраивать ufw
+  --skip-tuning          оставить настройки ядра, без --swap-size сохранить swap
+  --skip-firewall        оставить управление UFW администратору (выбор сохранится)
+  --firewall             включить управление UFW установщиком
   --skip-netcheck        не проверять сеть и DNS перед установкой
   --reconfigure          игнорировать сохранённые ответы
   --yes                  без вопросов (нужны флаги)
@@ -181,6 +189,7 @@ while [[ $# -gt 0 ]]; do
             SECRET_KEY="$(cat -- "$2")"; shift ;;
         --dry-run) DRY_RUN=true ;;
         --manager-only) MANAGER_ONLY=true ;;
+        --repair) REPAIR=true ;;
         --advanced) ADVANCED=true ;;
         --tuning) TUNING="${2:?}"; shift ;;
         --tune) TUNING="manual:${2:?}"; shift ;;
@@ -198,7 +207,8 @@ HELP_DNS
         --upgrade-system)  UPGRADE_SYSTEM=true ;;
         --swap-size)       SWAP_EXPLICIT=true; SWAP_SIZE="${2:?}"; shift ;;
         --swap-only)       SWAP_ONLY=true ;;
-        --skip-firewall)   SKIP_FIREWALL=true ;;
+        --skip-firewall)   SKIP_FIREWALL=true; USE_UFW=no ;;
+        --firewall)        SKIP_FIREWALL=false; USE_UFW=yes ;;
         --skip-netcheck)   SKIP_NETCHECK=true ;;
         --panel-ip)        PANEL_IP="${2:?}"; shift ;;
         --panel-port)      PANEL_PORT="${2-}"; shift || true ;;
@@ -1581,12 +1591,45 @@ apply_tuning() {
 # END TUNING
 
 # BEGIN INSTALL_STATE
+install_receipt() {
+    sha256sum < "${BASH_SOURCE[0]}" || return 1
+    sha256sum "$ANSWERS_FILE" "$NODE_DIR/.env" "$NODE_DIR/docker-compose.yml" \
+        "$STATE_DIR/configs/.active" /usr/local/bin/nodego /usr/local/sbin/rw-{configs,backup,node-update,healthcheck}.sh
+}
+
+installation_unchanged() {
+    local key actual
+    [ "$SCHEMA" = 2 ] && [ "$REPAIR" = false ] && [ "$RECONFIGURE" = false ] &&
+        [ "$UPGRADE_SYSTEM" = false ] && [ "$SWAP_EXPLICIT" = false ] &&
+        [ "$TUNING" = system ] && [ -z "$PROFILE_FROM" ] || return 1
+    [ -s "$STATE_DIR/last-apply.sha256" ] && [ -s "$STATE_DIR/managed.sha256" ] &&
+        [ -f "${BASH_SOURCE[0]}" ] && [ ! -e "$STATE_DIR/first-run.incomplete" ] || return 1
+    for key in PROFILE PANEL_IP PANEL_PORT NODE_PORT SECRET_KEY CONNECT_PORT HYSTERIA USE_SELFSTEAL \
+            DOMAIN SELFSTEAL_PORT TEMPLATE DUAL_IP IP1 IP2 USE_DNS AUTO_UPDATE ALERTS TG_TOKEN TG_CHAT \
+            CERT_DIR CERT_SOURCE USE_UFW; do
+        [[ -v "OLD[$key]" && "${OLD[$key]}" = "${!key}" ]] || return 1
+    done
+    actual="$(install_receipt 2>/dev/null)" || return 1
+    [ "$actual" = "$(cat "$STATE_DIR/last-apply.sha256")" ]
+}
+
+archive_old_cron() {
+    local cron=/etc/cron.d/remnawave-maintenance
+    local original=0f9398493846a5e23f4c30a9d111101fdf7631201a91a296ac8ea557d84b6b5e
+    [ -e "$cron" ] || return 0
+    if [ -f "$cron" ] && [ ! -L "$cron" ] && printf '%s  %s\n' "$original" "$cron" | sha256sum --status -c -; then
+        mv -T -- "$cron" "$OPS_DIR/old/remnawave-maintenance" || warn "Проверьте старую очистку журналов в $cron."
+    else
+        warn "Нестандартное задание $cron сохранено. Проверьте его вручную."
+    fi
+}
+
 begin_snapshot() {
     local item
     umask 077
     OPS_DIR="$(mktemp -d /etc/.remnanode-txn.XXXXXXXX)"
     mkdir -p "$NODE_DIR" "$OPS_DIR/old"
-    for item in answers.env alerts.env net.env net.owned configs tuning.conf; do
+    for item in answers.env alerts.env net.env net.owned configs tuning.conf managed.sha256 last-apply.sha256; do
         if [ -e "$STATE_DIR/$item" ]; then cp -a "$STATE_DIR/$item" "$OPS_DIR/old/"; fi
     done
     snapshot_node || die "Не удалось создать снимок ноды."
@@ -1618,8 +1661,9 @@ end_operation() {
         elif cmp -s "$file" "$OPS_DIR/sysctl.next"; then rm -f "$file"; fi
     fi
     if [ -s "$OPS_DIR/old/answers.env" ]; then
-        for f in answers.env alerts.env tuning.conf; do
-            if [ -f "$OPS_DIR/old/$f" ]; then cp -a "$OPS_DIR/old/$f" "$STATE_DIR/"; fi
+        for f in answers.env alerts.env tuning.conf managed.sha256 last-apply.sha256; do
+            if [ -f "$OPS_DIR/old/$f" ]; then cp -a "$OPS_DIR/old/$f" "$STATE_DIR/"
+            elif [ -f "$STATE_DIR/$f" ]; then mv "$STATE_DIR/$f" "$OPS_DIR/failed-$f"; fi
         done
         if [ -d "$OPS_DIR/old/configs" ]; then
             if [ -d "$STATE_DIR/configs" ]; then mv "$STATE_DIR/configs" "$OPS_DIR/failed-configs"; fi
@@ -1974,6 +2018,14 @@ def restore(archive, apply):
                     print("перенести в предыдущую копию", name)
                     obsolete.append(name)
         changes.extend(obsolete)
+        # A digest from a different host cannot describe this machine. Rebuild
+        # the local integrity check from the already verified file.
+        if NODE + ".env" in changes:
+            marker = STATE + "managed.sha256"
+            target = stage / marker
+            target.write_bytes(f"{files[NODE + '.env']}  {ROOT / NODE / '.env'}\n".encode())
+            changes.append(marker)
+            print("пересчитать локально", marker)
         print("Проверено", datetime.now().isoformat(timespec="seconds"))
         print("Используйте только доверенную копию. Сеть, снимок DNS, таймеры, образы и панель сверяются отдельно.")
         if not apply or not changes:
@@ -2444,7 +2496,7 @@ def new_tag(used):
 
 def new_config():
     return {
-        "log": {"loglevel": "warning", "access": "none", "dnsLog": False, "maskAddress": "half"},
+        "log": {"loglevel": "warning", "access": "none", "dnsLog": False, "maskAddress": "full"},
         "inbounds": [],
         "outbounds": [{"tag": "DIRECT", "protocol": "freedom"},
                       {"tag": "BLOCK", "protocol": "blackhole"}],
@@ -2459,14 +2511,14 @@ def new_inbound(kind, used):
     inbound = {"tag": new_tag(used), "port": port, "listen": "0.0.0.0",
                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}}
     if kind == "hy2":
-        inbound["sniffing"]["routeOnly"] = True
+        inbound["sniffing"].update(routeOnly=True, metadataOnly=False, destOverride=[])
         inbound.update(protocol="hysteria", settings={"clients": [], "version": 2},
                        streamSettings={"network": "hysteria", "security": "tls",
                                        "tlsSettings": {"alpn": ["h3"], "serverName": domain,
                                                        "certificates": [cert]},
                                        "hysteriaSettings": {"version": 2, "udpIdleTimeout": 60}})
     else:
-        stream = {"network": kind, "security": "reality",
+        stream = {"network": ("raw" if mode and kind == "tcp" else kind), "security": "reality",
                   "realitySettings": {"show": False, "xver": 0, "target": target,
                                       "serverNames": names, **reality_identity()}}
         if kind == "xhttp":
@@ -2573,11 +2625,12 @@ def selected(previous, source):
         require(set(items).intersection(networks[mode]), "В экспорте нет входов выбранного режима.")
         # При повторном импорте того же файла сохраняем добавленный ранее вход.
         # Не переносим входы между разными источниками.
-        if ".active" in previous and files[mode] in previous:
+        if ".active" in previous:
             prior = decode(previous[".active"])
-            if prior.get("source") == imported and prior.get("mode") == mode and (
-                    prior.get("sha256") == hashlib.sha256(previous[files[mode]]).hexdigest()):
-                active = inspect_config(decode(previous[files[mode]]), mode)
+            if prior.get("source") == imported:
+                existing, marker = current(previous)
+                active = inspect_config(existing, marker["mode"])
+                active.update(marker["parked"])
                 parked = {k: v for k, v in active.items() if k not in items}
     elif previous:
         require(".active" in previous, "Неизвестно, какой профиль назначен в панели. " + source_hint)
@@ -2801,7 +2854,7 @@ asset_digest() {
     case "$1" in
         # start:sha
         docs/FAKEDNS.md) echo 5d8fe721d7df489653005507c9b9b4f24761589be65628d614d44a2fd520c7e9 ;;
-        nodego.sh) echo 4ad47d0539f417127e3c09a90daf68fb5468d44a9bea187d023b4162f1b67b82 ;;
+        nodego.sh) echo 8547cd8be981537a737ada78e1a3399403b099a31ad586b502588147ca1c43ee ;;
         templates/blog/index.html) echo 0807591c7f77ca3dd540aa603c55b95c2519f21021939a166e6161dd5db00b92 ;;
         templates/dashboard/index.html) echo 0a424851378c5c4d1528e50fee5307ed9a7c66c72bd1db30ddd34656930c8564 ;;
         templates/docs/index.html) echo bf0f55c877f4b3f68270785ea3a9e18ed6e0e988c24f1b41249d99c4af229690 ;;
@@ -2899,6 +2952,9 @@ begin_operation() {
     mkdir -p /run/lock
     exec 9>/run/lock/remnanode-ops.lock
     flock -n 9 || die "Уже выполняется другая операция с нодой."
+    local current=""
+    if [ -f "$ANSWERS_FILE" ]; then current="$(sha256sum "$ANSWERS_FILE")"; fi
+    [ "$current" = "$INITIAL_STATE" ] || die "За время диалога параметры изменились. Запустите установщик заново."
     export RW_LOCK_HELD=1
     LOG_ACTIVE=true
     log "Начало операции $VERSION"
@@ -3044,7 +3100,7 @@ PRESETS
 if [ "$USE_SELFSTEAL" = yes ]; then
     is_port "$SELFSTEAL_PORT" || die "Некорректный порт Caddy"
     if [ "$PROFILE" != hy2 ] && [ "$SELFSTEAL_PORT" -eq "$CONNECT_PORT" ]; then die "Порт локального сайта совпадает с клиентским."; fi
-    if [ "$NODE_PORT" -eq "$SELFSTEAL_PORT" ] || [ "$NODE_PORT" -eq 80 ] || [ "$CONNECT_PORT" -eq 80 ]; then die "Порты API, Caddy и клиентов конфликтуют."; fi
+    if [ "$NODE_PORT" -eq "$SELFSTEAL_PORT" ] || [ "$NODE_PORT" -eq 80 ] || [ "$CONNECT_PORT" -eq 80 ] || [ "$SELFSTEAL_PORT" -eq 80 ]; then die "Порты API, Caddy и клиентов конфликтуют."; fi
     if extra --template && [ ! -e "$SELFSTEAL_DIR/Caddyfile" ]; then
     note "Это оформление сайта. Оно не влияет на настройки клиента."
     TEMPLATE_KEYS=()
@@ -3223,12 +3279,16 @@ if [ -e "$NODE_DIR/.env" ] || [ -e "$NODE_DIR/docker-compose.yml" ]; then
     if [ -f "$STATE_DIR/managed.sha256" ] && ! sha256sum --status -c "$STATE_DIR/managed.sha256"; then
         die "Обнаружена ручная правка .env ноды. Сверьте её с answers.env до применения."
     fi
-    if [ "$SCHEMA" = 2 ] && [ ! -f "$STATE_DIR/configs/.active" ] && [ -z "$PROFILE_FROM" ]; then
+    if [ "$SCHEMA" = 2 ] && [ ! -f "$STATE_DIR/configs/.active" ] && [ ! -f "$STATE_DIR/first-run.incomplete" ] && [ -z "$PROFILE_FROM" ]; then
         die "Отсутствуют метаданные профиля. Укажите --profile-from с проверенным экспортом."
     fi
 fi
 if [ "$SCHEMA" != 2 ] && { [ -d "$STATE_DIR/configs" ] || [ -e "$NODE_DIR/.env" ]; } && [ -z "$PROFILE_FROM" ]; then
-    die "Для перехода с прежней версии нужен экспорт активного Config Profile через --profile-from. Обновить только меню можно с --manager-only."
+    if [ "$ASSUME_YES" = false ]; then
+        note "Для сохранения ключей экспортируйте активный Config Profile из панели в приватный файл на VPS."
+        ask PROFILE_FROM "Путь к файлу экспорта" ""
+    fi
+    [ -n "$PROFILE_FROM" ] || die "Для миграции нужен --profile-from. Обновить только меню можно с --manager-only."
 fi
 if [ -n "$PROFILE_FROM" ]; then
     [ -s "$PROFILE_FROM" ] || die "Файл --profile-from не найден или пуст."
@@ -3251,6 +3311,9 @@ for k in NODE_PORT CONNECT_PORT PROFILE DOMAIN USE_DNS DUAL_IP AUTO_UPDATE ALERT
     if [[ -v "OLD[$k]" && "${OLD[$k]}" != "${!k}" ]]; then note "$k   ${OLD[$k]} → ${!k}"; fi
 done
 if [ -e "$NODE_DIR/.env" ]; then warn "При смене параметров контейнера возможен краткий перерыв. Предыдущие настройки будут сохранены."; fi
+if [ -e /etc/cron.d/remnawave-maintenance ]; then
+    note "Если задание очистки общих журналов Docker совпадает с версией 1.3.5, оно будет перенесено в снимок."
+fi
 if [ "$USE_SELFSTEAL" = yes ]; then
     if [ ! -e "$SELFSTEAL_DIR/Caddyfile" ] && {
         [ -e "$SELFSTEAL_DIR/.env" ] || [ -e "$SELFSTEAL_DIR/docker-compose.yml" ] || [ -e "$SELFSTEAL_DIR/html/index.html" ]
@@ -3270,12 +3333,30 @@ fi
 
 plan_tuning
 if [ "$SWAP_EXPLICIT" = true ]; then note "Запрошено изменение swap ($SWAP_SIZE)."; fi
+if [ "$HYSTERIA" = yes ] && [ "$CERT_SOURCE" = external ] && command -v openssl >/dev/null; then
+    openssl verify -purpose sslserver -verify_hostname "$DOMAIN" -untrusted "$CERT_DIR/fullchain.crt" "$CERT_DIR/fullchain.crt" >/dev/null || die "Сертификат не соответствует домену или цепочка неполна"
+    _cert_pub="$(openssl x509 -in "$CERT_DIR/fullchain.crt" -pubkey -noout)" || die "Не читается сертификат"
+    _key_pub="$(openssl pkey -in "$CERT_DIR/private.key" -passin pass: -pubout)" || die "Не читается ключ"
+    [ -n "$_key_pub" ] && [ "$_key_pub" = "$_cert_pub" ] || die "Сертификат и ключ не составляют пару"
+    unset _cert_pub _key_pub
+fi
+if installation_unchanged; then
+    ok "Изменений нет. Пакеты, файлы и службы останутся как есть."
+    if [ "$DRY_RUN" = false ]; then
+        note "Проверяю API и профиль. Для повторного применения используйте --repair."
+        wait_service remnanode "$NODE_PORT" 3 || die "API недоступен. Проверьте nodego doctor."
+        /usr/local/sbin/rw-configs.sh test selected || die "Проверьте профиль и контейнер."
+        note "Проверка всех служб — nodego doctor --strict."
+    fi
+    exit 0
+fi
 if [ "$DRY_RUN" = true ]; then
     note "Предпросмотр завершён. Применение, внешняя сеть, проверка ACME и запуск контейнеров пропущены."
     exit 0
 fi
 confirm_install
 begin_operation
+if [ -f "$SCRIPT_DIR/nodego.sh" ] || command -v curl >/dev/null; then prepare_assets; fi
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 
@@ -3349,13 +3430,15 @@ note "docker: $DOCKER_BIN"
 # ============================================================================
 # 5. Тюнинг системы
 # ============================================================================
-prepare_assets
+if [ -z "${ASSET_DIR:-}" ]; then prepare_assets; fi
 begin_snapshot
+if [ ! -f "$ANSWERS_FILE" ]; then : > "$STATE_DIR/first-run.incomplete"; fi
 install_manager
 # сохраняем ответы для повторного запуска
 umask 077
 cat > "$OPS_DIR/answers.new" <<EOF
 SCHEMA='2'
+USE_UFW=$(env_quote "$USE_UFW")
 PROFILE=$(env_quote "$PROFILE")
 CERT_SOURCE=$(env_quote "$CERT_SOURCE")
 CERT_DIR=$(env_quote "$CERT_DIR")
@@ -3697,6 +3780,12 @@ EOF
         unset _x self_a_ips self_srv_ips self_a_match 2>/dev/null || true
     fi
 
+    if [ "$HAS_CERT" = false ] && command -v dig >/dev/null; then
+        _aaaa="$(dig +short +time=2 +tries=1 AAAA "$DOMAIN" | grep ':' || true)"
+        if [ -n "$_aaaa" ]; then
+            warn "Обнаружена запись AAAA. Проверьте доступность TCP/80 через IPv6 для выпуска сертификата."
+        fi
+    fi
     note "Запускаю Caddy…"
     start_caddy || die "Caddy: конфиг невалиден, запуск не удался или порт $SELFSTEAL_PORT не слушает. Проверьте docker logs selfsteal; существующие конфиги сохранены."
 
@@ -4139,8 +4228,16 @@ if [ "$USE_SELFSTEAL" = yes ]; then
 fi
 /usr/local/sbin/rw-backup.sh create >/dev/null || die "Первая полная копия не создана"
 /usr/local/sbin/rw-healthcheck.sh --report || warn "Проверьте nodego doctor"
-sha256sum "$NODE_DIR/.env" > "$STATE_DIR/managed.sha256"
-chmod 600 "$STATE_DIR/managed.sha256"
+sha256sum "$NODE_DIR/.env" > "$OPS_DIR/managed.new"
+chmod 600 "$OPS_DIR/managed.new"
+mv -fT "$OPS_DIR/managed.new" "$STATE_DIR/managed.sha256"
+if [ -f "${BASH_SOURCE[0]}" ]; then
+    install_receipt > "$OPS_DIR/last-apply.new"
+    chmod 600 "$OPS_DIR/last-apply.new"
+    mv -fT "$OPS_DIR/last-apply.new" "$STATE_DIR/last-apply.sha256"
+fi
+archive_old_cron
+rm -f -- "$STATE_DIR/first-run.incomplete"
 INSTALL_OK=true
 hdr "Нода и профиль подготовлены локально"
 say "  1. В Remnawave откройте Config Profiles и создайте отдельный профиль для теста."
