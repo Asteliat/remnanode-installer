@@ -2140,11 +2140,6 @@ services:
     image: $CADDY_IMAGE
     container_name: selfsteal
     restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
     network_mode: host
     stop_grace_period: 15s
     # Caddyfile использует {\$SELF_STEAL_DOMAIN}/{\$SELF_STEAL_PORT} — переменные
