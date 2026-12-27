@@ -175,12 +175,15 @@ class InstallerTests(unittest.TestCase):
                  ("ufw allow from 1.2.3.4 to any port 2222 proto tcp", True),
                  ("ufw allow 2222/tcp", False), ("ufw allow 2200:2300/tcp", False),
                  ("ufw allow from 9.9.9.9 to any port 2222 proto tcp", False),
+                 ("ufw allow 2222/udp", True), ("ufw limit 2222/tcp", False),
+                 ("ufw allow 2222/tcp comment 'from 1.2.3.4 to any'", False),
+                 ("ufw allow from any port 80 to any", False),
                  ("ufw allow SomeApp", False), ("ufw allow 80,2222/tcp", False))
         for rules, allowed in cases:
             with self.subTest(rules=rules):
                 body = function("check_api_firewall") + UFW_POLICY_MOCK + f'''
                     NODE_PORT=2222; PANEL_IP=1.2.3.4
-                    ufw() {{ printf '%s\\n' '{rules}'; }}
+                    ufw() {{ if [ "$1" = status ]; then echo "Status: inactive"; else printf '%s\\n' "{rules}"; fi; }}
                     warn() {{ echo "$*"; }}
                     check_api_firewall
                 '''
@@ -249,7 +252,8 @@ class InstallerTests(unittest.TestCase):
             body = function('check_api_firewall') + UFW_POLICY_MOCK + f'''
                 NODE_PORT=2222; PANEL_IP=1.2.3.4
                 ufw() {{
-                    if [ "$1" = show ]; then echo 'ufw allow OpenSSH';
+                    if [ "$1" = status ]; then echo 'Status: inactive';
+                    elif [ "$1" = show ]; then echo 'ufw allow OpenSSH';
                     else printf 'Profile: OpenSSH\\nPort:\\n  {port}/tcp\\n'; fi
                 }}
                 warn() {{ :; }}
@@ -395,58 +399,126 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(spec=bad):
                 self.assertIn(f'{bad}=<>', result.stdout)
 
-    def ssh_firewall_section(self):
-        marker = 'SSH_PORTS="$(ssh_ports || true)"'
-        tail = SOURCE.split(marker, 1)[1].split('ufw --force enable', 1)[0]
-        return '    ' + marker + tail + 'ufw --force enable >/dev/null'
-
-    def test_all_ssh_ports_allowed(self):
-        body = (function('ssh_ports') + '\n' + function('check_api_firewall')
-                + UFW_POLICY_MOCK + r'''
-            is_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
-            NODE_PORT=2222; PANEL_IP=1.2.3.4; CONNECT_PORT=443; HYSTERIA=no
-            USE_SELFSTEAL=no; DUAL_IP=no
+    def test_ssh_ports_include_live_and_socket_activated(self):
+        body = function('ssh_ports') + r'''
+            is_port() { [[ "$1" =~ ^[0-9]+$ ]]; }
             sshd() { printf 'port 22\nport 2222\n'; }
+            ss() { echo 'LISTEN 0 128 [::]:3222 [::]:* users:(("sshd",pid=20,fd=5))'; }
+            systemctl() { echo '[::]:4222 (Stream)'; }
+            SSH_CONNECTION="192.0.2.1 5555 192.0.2.2 5222"
+            ssh_ports
+        '''
+        result = shell(body)
+        self.check(result)
+        self.assertEqual(set(result.stdout.split()), {'22', '2222', '3222', '4222', '5222'})
+
+    def test_port_protocol_and_bind(self):
+        for addr, bind, ok in [('192.0.2.10', '127.0.0.1', True),
+                               ('0.0.0.0', '127.0.0.1', False),
+                               ('[::]', '127.0.0.1', False),
+                               ('*', '0.0.0.0', False),
+                               ('127.0.0.1', '127.0.0.1', False)]:
+            with self.subTest(addr=addr, bind=bind):
+                body = function('check_port_owner') + f'''
+                    ss() {{ if [ "$1" = -ulnpH ]; then echo 'UNCONN 0 0 {addr}:443 *:*'; fi; }}
+                    docker() {{ return 1; }}
+                    check_port_owner 443 remnanode udp {bind}
+                '''
+                self.check(shell(body), ok)
+
+    def test_network_preflight_before_ufw(self):
+        funcs = '\n'.join(function(n) for n in (
+            'ssh_ports', 'check_port_owner', 'network_ports', 'check_api_firewall',
+            'firewall_preflight', 'network_firewall', 'hy2_ufw_enable', 'hy2_ufw_status'))
+        mocks = UFW_POLICY_MOCK + r'''
+            STATE_DIR=.; SKIP_FIREWALL=false
+            NODE_PORT=2222; PANEL_IP=1.2.3.4; CONNECT_PORT=443; HYSTERIA=no
+            IFACE=eth0; BIND_IP=0.0.0.0; USE_SELFSTEAL=no; DUAL_IP=no; PROFILE=xhttp
+            is_port() { [[ "$1" =~ ^[0-9]+$ ]]; }
+            sshd() { echo 'port 22'; }
+            systemctl() { :; }; docker() { return 1; }
             ss() { :; }
-            netstat() { :; }
             ufw() {
                 case "$1" in
                     status) printf 'Status: inactive\n' ;;
-                    *) printf '%s\n' "$*" >> ufw.log ;;
+                    app|show) : ;;
+                    *) echo "$*" >> ufw.log ;;
                 esac
             }
             warn() { echo "$*"; }; note() { :; }; ok() { :; }
             die() { echo "DIE: $*"; exit 1; }
-        ''' + self.ssh_firewall_section() + r'''
-            grep -q 'allow 22/tcp' ufw.log
-            grep -q 'allow 2222/tcp' ufw.log
-            grep -q -- '--force enable' ufw.log
-        ''')
-        with tempfile.TemporaryDirectory() as tmp:
-            result = shell(body, tmp)
-            self.check(result)
-            log = Path(tmp, 'ufw.log').read_text(encoding='utf-8')
-            self.assertIn('allow 22/tcp', log)
-            self.assertIn('allow 2222/tcp', log)
+        '''
+        cases = [
+            ('', True, True),
+            ('HYSTERIA=yes; PROFILE=hy2', True, False),
+            ('HYSTERIA=yes; PROFILE=hy2; USE_SELFSTEAL=yes; SELFSTEAL_PORT=443', True, True),
+            ('ss() { if [ "$2" = "sport = :443" ]; then echo busy; fi; }', False, False),
+            ('HYSTERIA=yes; ss() { if [ "$1" = -ulnpH ]; then echo busy; fi; }', False, False),
+            ('sshd() { echo "port 2222"; }', False, False),
+            ('sshd() { return 1; }; SSH_CONNECTION=""', False, False),
+            ('USE_SELFSTEAL=yes; SELFSTEAL_PORT=2222', False, False),
+        ]
+        for setup, allowed, tcp in cases:
+            with self.subTest(setup=setup), tempfile.TemporaryDirectory() as tmp:
+                result = shell(funcs + mocks + setup + '\nnetwork_firewall', tmp)
+                self.check(result, allowed)
+                log = Path(tmp, 'ufw.log')
+                self.assertEqual(log.exists(), allowed)
+                if allowed:
+                    rules = log.read_text(encoding='utf-8')
+                    self.assertIn('allow 22/tcp', rules)
+                    self.assertIn('--force enable', rules)
+                    self.assertEqual('allow 443/tcp' in rules, tcp)
+                    self.assertEqual('allow 443/udp' in rules, 'HYSTERIA=yes' in setup)
 
-        # Ни sshd -T, ни ss/netstat не дали портов — не подставляем 22 молча,
-        # а падаем до включения ufw (иначе после enable можно остаться без SSH).
-        body = (function('ssh_ports') + '\n' + function('check_api_firewall')
-                + UFW_POLICY_MOCK + r'''
-            is_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+    def test_hy2_ufw_ownership_and_failed_delete(self):
+        funcs = '\n'.join(function(n) for n in ('hy2_ufw_disable', 'hy2_ufw_status', 'hy2_ufw_enable'))
+        mocks = r'''
+            STATE_DIR=.; CONNECT_PORT=443
+            check_port_owner() { return 0; }
+            warn() { echo "$*"; }
+            ufw() {
+                if [ "$1" = show ]; then cat rules; return 0; fi
+                echo "$*" >> calls
+                if [ "$1" = allow ]; then
+                    echo "ufw allow 443/udp comment 'hysteria2 QUIC 443'" > rules
+                elif [ "$1" = --force ] && [ ! -f fail ]; then
+                    : > rules
+                else
+                    return 1
+                fi
+            }
+        '''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rules').write_text("ufw allow 443/udp comment 'foreign'\n", encoding='utf-8')
+            self.check(shell(funcs + mocks + 'hy2_ufw_enable', tmp))
+            self.check(shell(funcs + mocks + 'hy2_ufw_disable', tmp), False)
+            self.assertFalse((root / 'calls').exists())
+            (root / 'rules').write_text('', encoding='utf-8')
+            self.check(shell(funcs + mocks + 'hy2_ufw_enable', tmp))
+            (root / 'fail').touch()
+            self.check(shell(funcs + mocks + 'hy2_ufw_disable', tmp), False)
+            self.assertTrue((root / 'ufw-hy2.port').exists())
+            (root / 'fail').unlink()
+            self.check(shell(funcs + mocks + 'hy2_ufw_disable', tmp))
+            self.assertFalse((root / 'ufw-hy2.port').exists())
+            self.assertIn('--force delete allow 443/udp comment hysteria2 QUIC 443',
+                          (root / 'calls').read_text(encoding='utf-8'))
+
+    def test_ufw_ipv6_unprotected(self):
+        body = function('check_api_firewall').replace('/proc/net/if_inet6', './if_inet6') + r'''
             NODE_PORT=2222; PANEL_IP=1.2.3.4
-            sshd() { return 1; }
-            ss() { :; }
-            netstat() { :; }
-            ufw() { case "$1" in status) printf 'Status: inactive\n' ;; *) : ;; esac; }
-            warn() { echo "$*"; }; note() { :; }; ok() { :; }
-            die() { echo "DIE: $*"; exit 1; }
-        ''' + self.ssh_firewall_section())
+            : > if_inet6
+            warn() { echo "$*"; }
+            ufw() { printf 'Status: active\nDefault: deny (incoming)\n'; }
+            grep() { case "$*" in *"IPV6"*) return 1 ;; esac; command grep "$@"; }
+            check_api_firewall
+        '''
         with tempfile.TemporaryDirectory() as tmp:
             result = shell(body, tmp)
             self.check(result, False)
-            self.assertIn('Не удалось определить SSH-порт', result.stdout)
-            self.assertFalse(Path(tmp, 'ufw.log').exists())
+            self.assertIn('IPv6', result.stdout)
 
     def test_manual_cert_is_wired_on_existing_stack(self):
         section = SOURCE.split('    hdr "9. Caddy selfsteal"', 1)[1]
@@ -508,13 +580,14 @@ class InstallerTests(unittest.TestCase):
                     ufw() {{
                         case "$1" in
                             status) printf 'Status: %s\\n' "$ST"
-                                    [ -n "$DEF" ] && printf 'Default: %s (incoming), allow (outgoing), deny (routed)\\n' "$DEF"
+                                    [ -z "$DEF" ] || printf 'Default: %s (incoming), allow (outgoing), deny (routed)\\n' "$DEF"
                                     ;;
                             *) : ;;
                         esac
                     }}
                     grep() {{
                         case "$*" in
+                            *"IPV6"*) return 0 ;;
                             *"/etc/default/ufw"*) [ -n "$POLICY" ] || return 1
                                 printf 'DEFAULT_INPUT_POLICY="%s"\\n' "$POLICY" \
                                     | command grep "${{@:1:$#-1}}"; return ;;
@@ -565,63 +638,91 @@ class InstallerTests(unittest.TestCase):
 
     def test_secondary_ip_touches_only_own_rules(self):
         script = SOURCE.split("<<'SCRIPT_EOF'\n", 1)[1].split("\nSCRIPT_EOF", 1)[0]
-        script = script.replace('CONF=/etc/remnawave-setup/net.env', 'CONF=./net.env')
+        script = (script.replace('/etc/remnawave-setup/', './')
+                  .replace('/usr/local/sbin/', './').replace('/etc/systemd/system/', './'))
         mocks = r'''
             ip() {
                 case "$*" in
-                    "rule show")
-                        if [ -f old_del ]; then
-                            :   # старый код: правило уже удалено, чтобы не зациклиться
-                        elif [ -f rule_deleted ]; then
-                            printf '1001: from 10.0.0.9 lookup 100\n'
-                        else
-                            printf '1000: from 5.6.7.8 lookup 100\n'
-                            printf '1001: from 10.0.0.9 lookup 100\n'
-                        fi ;;
-                    "rule del priority 1000") echo "ip $*" >> calls; : > rule_deleted ;;
-                    # старый код удалял по table: помечаем, чтобы не зациклиться
-                    "rule del table 100") echo "ip $*" >> calls; : > old_del ;;
-                    "-o -4 addr show"*) printf '2: eth0    inet 1.2.3.4/32 scope global eth0\n' ;;
+                    "rule del priority 1000") echo "unsafe" >> calls; return 1 ;;
+                    *"rule show") cat rules ;;
+                    *"route show table 100") cat routes ;;
+                    *"addr show"*) printf '2: eth0 inet 1.2.3.4/32 scope global eth0\n' ;;
                     *) echo "ip $*" >> calls ;;
                 esac
             }
             iptables() {
                 case "$*" in
-                    "-t nat -S POSTROUTING")
-                        printf '%s\n' '-A POSTROUTING -o eth0 -m conntrack --ctstate NEW -m comment --comment "rw-secondary-ip" -j SNAT --to-source 5.6.7.8'
-                        printf '%s\n' '-A POSTROUTING -o eth0 -m conntrack --ctstate NEW -j SNAT --to-source 9.9.9.9'
-                        printf '%s\n' '-A POSTROUTING -o eth0 -j MASQUERADE' ;;
+                    "-t nat -S POSTROUTING") cat nat ;;
                     *) echo "iptables $*" >> calls ;;
                 esac
             }
+            systemctl() { echo "systemctl $*" >> calls; }
+            set -- --apply candidate.env
         '''
+        dual = 'MODE=dual\nIP1=1.2.3.4\nIP2=5.6.7.8\nIFACE=eth0\nGW=10.0.0.1\nBIND_IP=1.2.3.4\n'
+        single = 'MODE=single\nIP1=\nIP2=\nIFACE=\nGW=\nBIND_IP=0.0.0.0\n'
+        own_rule = '1000: from 5.6.7.8 lookup 100\n'
+        own_route = 'default via 10.0.0.1 dev eth0 src 5.6.7.8\n'
+        own_nat = ('-A POSTROUTING -o eth0 -m conntrack --ctstate NEW '
+                   '-m comment --comment "rw-secondary-ip" -j SNAT --to-source 5.6.7.8\n')
 
-        def run(mode):
+        def run(next_state, rules='', routes='', owned=False, marked='', legacy=False):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
-            Path(tmp.name, 'net.env').write_text(
-                f"MODE={mode}\nIP1=1.2.3.4\nIP2=5.6.7.8\nIFACE=eth0\nGW=10.0.0.1\n",
-                encoding='utf-8')
-            result = shell(mocks + script, tmp.name)
-            calls = Path(tmp.name, 'calls').read_text(encoding='utf-8')
-            return result, calls
+            root = Path(tmp.name)
+            for name, value in [('candidate.env', next_state), ('rules', rules), ('routes', routes),
+                                ('nat', marked + '-A POSTROUTING -o eth0 -j SNAT --to-source 9.9.9.9\n'),
+                                ('net.env', dual if owned or legacy else single), ('calls', '')]:
+                (root / name).write_text(value, encoding='utf-8', newline='\n')
+            if owned:
+                (root / 'net.owned').write_text(dual, encoding='utf-8', newline='\n')
+            prelude = ''
+            if legacy:
+                (root / 'rw-secondary-ip.sh').touch()
+                unit = script.split("unit_file() {", 1)[1].split("<<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+                (root / 'rw-secondary-ip.service').write_text(unit + '\n', encoding='utf-8', newline='\n')
+                prelude = 'sha256sum() { echo c198bc10538cc15eb5f7dee33e045a83f5a4397551d4940144184d87e8fa0f20; }\n'
+            result = shell(mocks + prelude + script, tmp.name)
+            return result, (root / 'calls').read_text(encoding='utf-8')
 
-        result, calls = run('dual')
-        self.check(result)
-        self.assertIn('ip rule del priority 1000', calls)
-        self.assertNotIn('rule del table', calls)
-        self.assertIn('ip rule add priority 1000', calls)
-        self.assertIn('-m comment --comment rw-secondary-ip', calls)
-        deletes = [line for line in calls.splitlines() if ' -D POSTROUTING ' in line]
-        self.assertTrue(deletes)
-        self.assertTrue(all('rw-secondary-ip' in line for line in deletes))
-        self.assertFalse(any('9.9.9.9' in line for line in deletes))
-        self.assertFalse(any('"rw-secondary-ip"' in line for line in deletes))
+        for rules, routes, owned, marked in [
+                ('1000: from all lookup 200', '', False, ''),
+                ('1001: from 10.0.0.9 lookup 100', '', False, ''),
+                (own_rule, own_route, False, own_nat),
+                ('', 'default via 192.0.2.10 dev eth0', False, ''),
+                (own_rule * 2, own_route, True, own_nat),
+                (own_rule, own_route + '192.0.2.0/24 dev eth0', True, own_nat),
+                (own_rule, own_route, True, own_nat.replace('eth0', 'eth1'))]:
+            with self.subTest(rules=rules, routes=routes, marked=marked):
+                result, calls = run(dual, rules, routes, owned, marked)
+                self.check(result, False)
+                self.assertEqual(calls, '')
 
-        result, calls = run('single')
+        result, calls = run(single, '1000: from all lookup 200', 'default via 192.0.2.10')
         self.check(result)
-        self.assertIn('режим single', result.stdout)
-        self.assertIn('ip rule del priority 1000', calls)
+        self.assertEqual(calls, '')
+        result, calls = run(dual)
+        self.check(result)
+        self.assertIn('rule add priority 1000 from 5.6.7.8/32 table 100', calls)
+        self.assertIn('route add default', calls)
+        self.assertNotIn('route replace', calls)
+        result, calls = run(dual, own_rule, own_route, True, own_nat)
+        self.check(result)
+        self.assertNotIn('iptables', calls)
+        self.assertNotIn('rule del', calls)
+        result, calls = run(single, own_rule, own_route, legacy=True)
+        self.check(result, False)
+        self.assertEqual(calls, '')
+        result, calls = run(single, own_rule, own_route, marked=own_nat, legacy=True)
+        self.check(result)
+        self.assertIn('rule del priority 1000 from 5.6.7.8/32 table 100', calls)
+        self.assertIn('systemctl disable --now rw-secondary-ip.service', calls)
+        result, calls = run(single, own_rule, own_route, True, own_nat)
+        self.check(result)
+        self.assertIn('rule del priority 1000 from 5.6.7.8/32 table 100', calls)
+        self.assertIn('route del default via 10.0.0.1 dev eth0 src 5.6.7.8 table 100', calls)
+        self.assertIn('-D POSTROUTING', calls)
+        self.assertNotIn('9.9.9.9', calls)
         self.assertNotIn('-A POSTROUTING', calls)
 
     # ------------------------------------- замечания второго исполнителя

@@ -705,16 +705,27 @@ wait_service() { # контейнер, TCP-порт, число попыток
 }
 
 # Разрешаем занятый порт только при доказанном владельце из нашего контейнера.
-check_port_owner() { # порт, контейнер
-    local port="$1" container="$2" listeners pids pid owners listener
-    listeners="$(ss -tlnpH "sport = :$port" 2>/dev/null)" || return 1
+check_port_owner() { # порт, контейнер, протокол, адрес привязки
+    local port="$1" container="$2" protocol="${3:-tcp}" bind="${4:-0.0.0.0}"
+    local listeners pids pid owners="" listener addr flags
+    case "$protocol" in tcp) flags=-tlnpH ;; udp) flags=-ulnpH ;; *) return 1 ;; esac
+    listeners="$(ss "$flags" "sport = :$port" 2>/dev/null)" || return 1
     [ -n "$listeners" ] || return 0
-    owners="$(docker top "$container" -eo pid 2>/dev/null | awk 'NR>1 {print $1}')" || return 1
     while IFS= read -r listener; do
-        pids="$(printf '%s\n' "$listener" | grep -oE 'pid=[0-9]+' | cut -d= -f2)" || return 1
+        # Разные явные IPv4 не пересекаются. Не делаем предположений о v6only.
+        read -r _ _ _ addr _ <<< "$listener"
+        addr="${addr%:*}"
+        if [ "$bind" != 0.0.0.0 ] && [[ "$addr" =~ ^[0-9.]+$ ]] \
+            && [ "$addr" != 0.0.0.0 ] && [ "$addr" != "$bind" ]; then
+            continue
+        fi
+        if [ -z "$owners" ]; then
+            owners="$(docker top "$container" -eo pid 2>/dev/null | awk 'NR>1 {print $1}')" || return 1
+        fi
+        pids="$(grep -oE 'pid=[0-9]+' <<< "$listener" | cut -d= -f2)" || return 1
         [ -n "$pids" ] || return 1
         for pid in $pids; do
-            printf '%s\n' "$owners" | grep -qx "$pid" || return 1
+            grep -qx "$pid" <<< "$owners" || return 1
         done
     done <<< "$listeners"
 }
@@ -796,27 +807,38 @@ check_api_firewall() {
     local rules sshports status
     # UFW может быть активен с «default allow incoming»: широких правил нет,
     # а API всё равно открыт всему интернету. Политику проверяем отдельно.
-    status="$(LC_ALL=C ufw status verbose 2>/dev/null || true)"
-    if printf '%s\n' "$status" | grep -q '^Status: active'; then
-        if ! printf '%s\n' "$status" | grep -qE '^Default: deny \(incoming\)'; then
-            warn "UFW активен, но политика по умолчанию не «deny incoming» — API $NODE_PORT открыт всем. Выполните: ufw default deny incoming"
+    UFW_ACTIVE=no
+    status="$(LC_ALL=C ufw status verbose 2>/dev/null)" || return 1
+    if grep -q '^Status: active' <<< "$status"; then
+        UFW_ACTIVE=yes
+        if ! grep -qE '^Default: deny \(incoming\)' <<< "$status"; then
+            warn "UFW: для API требуется политика deny incoming."
             return 1
         fi
-    elif ! grep -qE '^DEFAULT_INPUT_POLICY="?DROP"?$' /etc/default/ufw 2>/dev/null; then
-        warn "UFW выключен, а /etc/default/ufw не задаёт DEFAULT_INPUT_POLICY=\"DROP\" — после включения API $NODE_PORT будет открыт всем. Выполните: ufw default deny incoming"
+    elif ! grep -q '^Status: inactive' <<< "$status" || ! grep -qE '^DEFAULT_INPUT_POLICY="?DROP"?$' /etc/default/ufw 2>/dev/null; then
+        warn "Не удалось подтвердить DROP для входящих до включения UFW."
+        return 1
+    fi
+    if [ -e /proc/net/if_inet6 ] && ! grep -qE '^IPV6="?yes"?$' /etc/default/ufw 2>/dev/null; then
+        warn "IPv6 доступен, но UFW не защищает IPv6. Проверьте IPV6=yes."
         return 1
     fi
     rules="$(LC_ALL=C ufw show added)" || return 1
     # OpenSSH часто уже разрешён на VPS; доверяем не имени, а портам профиля.
     sshports="$(LC_ALL=C ufw app info OpenSSH 2>/dev/null | awk '/^Ports?:/ {found=1; next} found && NF {gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit}' || true)"
-    if printf '%s\n' "$rules" | awk -v port="$NODE_PORT" -v panel="$PANEL_IP" -v sshports="$sshports" '
-        /^ufw allow / {
+    if ! awk -v port="$NODE_PORT" -v panel="${PANEL_IP%/32}" -v sshports="$sshports" '
+        /^ufw (allow|limit) / {
+            sub(/ comment .*/, "")
+            if ($3=="out" || / proto udp( |$)/ || $3 ~ /\/udp$/) next
             if (index($0, "from " panel " to ") || index($0, "from " panel "/32 to ")) next
             dest=$3
             if (dest=="OpenSSH") dest=sshports
-            for (i=3;i<=NF;i++) if ($i=="port") dest=$(i+1)
-            sub(/\/(tcp|udp)$/, "", dest)
-            # Неизвестный профиль приложения/Anywhere тоже требует ручной проверки.
+            to=0
+            for (i=3;i<=NF;i++) {
+                if ($i=="to") to=1
+                if (to && $i=="port") dest=$(i+1)
+            }
+            sub(/\/tcp$/, "", dest)
             if (dest !~ /^[0-9,:]+$/) { bad=1; next }
             count=split(dest, items, ",")
             for (j=1;j<=count;j++) {
@@ -824,32 +846,375 @@ check_api_firewall() {
                 if ((n==1 && bounds[1]==port) || (n==2 && bounds[1]<=port && bounds[2]>=port)) bad=1
             }
         }
-        END { exit !bad }
-    '; then
+        END { exit bad }
+    ' <<< "$rules"; then
         warn "UFW: прежние разрешения могут открывать API $NODE_PORT не только панели. Чужие правила не удалены; проверьте ufw show added."
         return 1
     fi
 }
 
-# Все SSH-порты. При «Port 22» + «Port 2222» админ ходит на второй, а раньше
-# в ufw открывался только первый — после ufw enable это lockout. Если sshd -T
-# не отработал, смотрим фактические слушатели sshd; пустой список — не гадаем
-# про 22, а честно падаем до включения ufw.
+# Объединяем настройки sshd, работающие сокеты, socket activation и текущий сеанс.
 ssh_ports() {
-    local ports="" p out=""
-    ports="$(sshd -T 2>/dev/null | awk '/^port /{print $2}' | sort -un || true)"
-    if [ -z "$ports" ] && command -v ss >/dev/null 2>&1; then
-        ports="$(ss -tlnpH 2>/dev/null | awk '/users:\(\("sshd"/ {n=split($4,a,":"); print a[n]}' | sort -un || true)"
-    fi
-    if [ -z "$ports" ] && command -v netstat >/dev/null 2>&1; then
-        ports="$(netstat -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un || true)"
-    fi
-    for p in $ports; do
+    local ports p out=""
+    ports="$(
+        sshd -T 2>/dev/null | awk '/^port /{print $2}' || true
+        ss -tlnpH 2>/dev/null | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' || true
+        systemctl show -p Listen --value ssh.socket sshd.socket 2>/dev/null \
+            | awk '{for(i=2;i<=NF;i++) if ($i=="(Stream)") {n=split($(i-1),a,":"); print a[n]}}' || true
+        printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NF==4 {print $4}'
+    )"
+    while IFS= read -r p; do
         is_port "$p" || continue
         out="${out}${out:+$'\n'}$p"
-    done
+    done <<< "$ports"
     [ -n "$out" ] || return 1
-    printf '%s\n' "$out"
+    sort -un <<< "$out"
+}
+
+network_ports() {
+    local p
+    # Ведущие нули меняют смысл сравнения номеров портов.
+    for p in "$NODE_PORT" "$CONNECT_PORT" "${SELFSTEAL_PORT:-9443}"; do
+        if ! [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] || ! is_port "$p"; then die "Некорректный порт: $p"; fi
+    done
+    [ "$NODE_PORT" != "$CONNECT_PORT" ] || die "API совпадает с портом клиентов."
+    check_port_owner "$NODE_PORT" remnanode || die "Конфликт API $NODE_PORT/tcp: порт занят или владелец неизвестен."
+    if [ "${PROFILE:-}" != hy2 ]; then
+        check_port_owner "$CONNECT_PORT" remnanode || die "Конфликт Xray $CONNECT_PORT/tcp: проверьте владельца."
+    fi
+    if [ "$HYSTERIA" = yes ]; then
+        check_port_owner "$CONNECT_PORT" remnanode udp || die "Конфликт Hysteria2 $CONNECT_PORT/udp: проверьте владельца."
+    fi
+    if [ "$USE_SELFSTEAL" = yes ]; then
+        [ "$NODE_PORT" != 80 ] && [ "$CONNECT_PORT" != 80 ] || die "Для Caddy требуется отдельный 80/tcp."
+        check_port_owner 80 selfsteal tcp "$BIND_IP" || die "Конфликт Caddy $BIND_IP:80/tcp."
+        if [ "${PROFILE:-}" = hy2 ]; then
+            check_port_owner "$CONNECT_PORT" selfsteal tcp "$BIND_IP" || die "Конфликт HTTPS $BIND_IP:$CONNECT_PORT."
+        else
+            case "$SELFSTEAL_PORT" in
+                80|"$CONNECT_PORT"|"$NODE_PORT") die "Порт Caddy $SELFSTEAL_PORT совпадает с другим портом." ;;
+            esac
+            check_port_owner "$SELFSTEAL_PORT" selfsteal tcp 127.0.0.1 || die "Конфликт Caddy 127.0.0.1:$SELFSTEAL_PORT."
+        fi
+    fi
+}
+
+# Владение требует и локальной записи, и точного комментария UFW.
+hy2_ufw_status() {
+    local rules
+    rules="$(LC_ALL=C ufw show added)" || return 1
+    awk -v p="$CONNECT_PORT/udp" -v tag="hysteria2 QUIC $CONNECT_PORT" '
+        $1=="ufw" && $2=="allow" && $3==p {
+            s=$0; sub(/^ufw allow [0-9]+\/udp comment /, "", s)
+            gsub(/^\047|\047$/, "", s)
+            if (s==tag) own++; else other++
+        }
+        END {if (other || own>1) print "other"; else if (own) print "tagged"; else print "absent"}
+    ' <<< "$rules"
+}
+
+hy2_ufw_enable() {
+    local state file="$STATE_DIR/ufw-hy2.port"
+    check_port_owner "$CONNECT_PORT" remnanode udp "${1:-0.0.0.0}" || return 1
+    state="$(hy2_ufw_status)" || return 1
+    if [ -f "$file" ] && ! grep -Fxq "$CONNECT_PORT" "$file"; then
+        warn "Сохранено правило другого порта HY2. Сначала проверьте UFW."
+        return 1
+    fi
+    if [ "$state" != absent ]; then
+        [ "$state" = tagged ] && [ -f "$file" ] && return 0
+        warn "Уже существует правило $CONNECT_PORT/udp. Его владелец неизвестен, оставляю без изменений."
+        return 0
+    fi
+    ufw allow "$CONNECT_PORT/udp" comment "hysteria2 QUIC $CONNECT_PORT" >/dev/null || return 1
+    (umask 077; printf '%s\n' "$CONNECT_PORT" > "$file") || return 1
+}
+
+hy2_ufw_disable() {
+    local state file="$STATE_DIR/ufw-hy2.port"
+    state="$(hy2_ufw_status)" || return 1
+    if [ "$state" = absent ] && [ ! -f "$file" ]; then return 0; fi
+    if [ "$state" != tagged ] || ! grep -Fxq "$CONNECT_PORT" "$file" 2>/dev/null; then
+        warn "Не удалось подтвердить владельца правила $CONNECT_PORT/udp. Проверьте UFW вручную."
+        return 1
+    fi
+    ufw --force delete allow "$CONNECT_PORT/udp" comment "hysteria2 QUIC $CONNECT_PORT" >/dev/null || return 1
+    [ "$(hy2_ufw_status)" = absent ] || return 1
+    rm -f "$file"
+}
+
+firewall_preflight() {
+    local p
+    check_api_firewall || die "Нельзя подтвердить доступ к API только от панели. Проверьте UFW."
+    SSH_PORTS="$(ssh_ports)" || die "Не удалось определить SSH-порт(ы), UFW не включён."
+    for p in $SSH_PORTS; do
+        [ "$p" != "$NODE_PORT" ] || die "Конфликт SSH с API на $p."
+        if [ "${PROFILE:-}" != hy2 ] || [ "$USE_SELFSTEAL" = yes ]; then
+            [ "$p" != "$CONNECT_PORT" ] || die "Конфликт SSH с портом $p."
+        fi
+        if [ "$USE_SELFSTEAL" = yes ]; then
+            [ "$p" != 80 ] && [ "$p" != "$SELFSTEAL_PORT" ] || die "Конфликт SSH с Caddy на $p."
+        fi
+    done
+    if [ -f "$STATE_DIR/ufw-hy2.port" ]; then
+        grep -Fxq "$CONNECT_PORT" "$STATE_DIR/ufw-hy2.port" || die "Перед сменой порта HY2 проверьте прежнее правило UFW."
+        [ "$(hy2_ufw_status)" = tagged ] || die "Сохранённое правило HY2 отличается от UFW."
+    elif [ "$HYSTERIA" = yes ]; then
+        hy2_ufw_status >/dev/null || die "Ошибка чтения UFW."
+    fi
+}
+
+network_firewall() {
+    local p
+    network_ports
+    if [ "$SKIP_FIREWALL" = true ]; then warn "Пропущено (--skip-firewall)"; return 0; fi
+    firewall_preflight
+    # На уже защищённом VPS не расширяем действующие разрешения SSH.
+    if [ "$UFW_ACTIVE" = no ]; then
+        for p in $SSH_PORTS; do
+            ufw allow "$p/tcp" comment 'SSH' >/dev/null || die "Ошибка UFW для SSH $p."
+        done
+    fi
+    if [ "$USE_SELFSTEAL" = yes ]; then
+        ufw allow 80/tcp comment 'ACME HTTP-01 + redirect' >/dev/null || die "Ошибка UFW для HTTP."
+    fi
+    if [ "${PROFILE:-}" != hy2 ] || [ "$USE_SELFSTEAL" = yes ]; then
+        ufw allow "$CONNECT_PORT/tcp" comment "remnanode inbound $CONNECT_PORT" >/dev/null || die "Ошибка UFW для TCP."
+    fi
+    if [ "$HYSTERIA" = yes ]; then
+        hy2_ufw_enable || die "Не удалось разрешить HY2 в UFW."
+    elif [ -f "$STATE_DIR/ufw-hy2.port" ]; then
+        hy2_ufw_disable || die "Не удалось удалить прежнее правило HY2 в UFW."
+    fi
+    ufw allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment "remnanode API $NODE_PORT" >/dev/null \
+        || die "Ошибка UFW для API."
+    if [ "$UFW_ACTIVE" = no ]; then
+        ufw --force enable >/dev/null || die "Не удалось включить UFW."
+    fi
+    ok "Правила UFW применены"
+}
+
+network_helper() {
+    cat <<'SCRIPT_EOF'
+#!/bin/bash
+# Remnawave network helper v2
+set -euo pipefail
+export LC_ALL=C
+umask 077
+CONF=/etc/remnawave-setup/net.env
+OWNED=/etc/remnawave-setup/net.owned
+UNIT=/etc/systemd/system/rw-secondary-ip.service
+HELPER=/usr/local/sbin/rw-secondary-ip.sh
+fail() { echo "rw-secondary-ip: $*" >&2; exit 1; }
+valid_ip() {
+    local octet
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && [ "$1" != 0.0.0.0 ] && [ "$1" != 255.255.255.255 ] || return 1
+    for octet in ${1//./ }; do [[ "$octet" != 0?* ]] && [ "$octet" -le 255 ] || return 1; done
+}
+read_net() {
+    local key val
+    MODE= IP1= IP2= IFACE= GW=
+    while IFS='=' read -r key val; do
+        case "$key" in
+            MODE|IP1|IP2|IFACE|GW) printf -v "$key" '%s' "$val" ;;
+            BIND_IP|''|\#*) ;;
+            *) fail "неизвестный параметр в $1" ;;
+        esac
+    done < "$1"
+    if [ "$MODE" = single ]; then
+        IP1= IP2= IFACE= GW=
+    else
+        [ "$MODE" = dual ] && valid_ip "$IP1" && valid_ip "$IP2" && valid_ip "$GW" \
+            && [ "$IP1" != "$IP2" ] && [[ "$IFACE" =~ ^[[:alnum:]_][[:alnum:]_.-]{0,14}$ ]] || fail "ошибка данных в $1"
+    fi
+}
+write_net() {
+    local tmp
+    tmp="$(mktemp "$1.XXXXXX")"
+    printf 'MODE=%s\nIP1=%s\nIP2=%s\nIFACE=%s\nGW=%s\nBIND_IP=%s\n' \
+        "$MODE" "$IP1" "$IP2" "$IFACE" "$GW" "${IP1:-0.0.0.0}" > "$tmp"
+    mv -f "$tmp" "$1"
+}
+unit_file() {
+    cat <<'EOF'
+[Unit]
+Description=Remnawave network scheme (1 or 2 IP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rw-secondary-ip.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+# Проверяем не только priority, но и ссылки других правил на таблицу 100.
+inspect_routes() {
+    local rules routes nat line
+    rules="$(ip -4 -N rule show)" || fail "ip rule show"
+    while read -r line; do
+        line="$(awk '{$1=$1;print}' <<< "$line")"
+        if [[ "$line" == 1000:* || " $line " == *" lookup 100 "* ]]; then
+            [ -n "$old_ip" ] && [ "$rule" = no ] \
+                && [ "$line" = "1000: from $old_ip lookup 100" ] || fail "занят priority 1000 или table 100: $line"
+            rule=yes
+        fi
+    done <<< "$rules"
+    if ! routes="$(ip -4 route show table 100 2>&1)"; then
+        [[ "$routes" == *"FIB table does not exist"* ]] || fail "$routes"
+        routes=""
+    fi
+    while read -r line; do
+        [ -n "$line" ] || continue
+        line="$(awk '{$1=$1;print}' <<< "$line")"
+        [ -n "$old_ip" ] && [ "$route" = no ] && [ "$line" = "default via $old_gw dev $old_dev src $old_ip" ] \
+            || fail "чужой маршрут в таблице 100: $line"
+        route=yes
+    done <<< "$routes"
+    nat="$(iptables -t nat -S POSTROUTING)" || fail "не удалось прочитать SNAT"
+    while read -r line; do
+        line="${line//\"/}"
+        [[ " $line " == *" --comment rw-secondary-ip "* ]] || continue
+        [ -n "$old_ip" ] && [ "$snat" = no ] && [ "$line" = "-A POSTROUTING ${old_nat[*]}" ] \
+            || fail "неизвестное правило SNAT с меткой rw-secondary-ip"
+        snat=yes
+    done <<< "$nat"
+    if [ "$MODE" = dual ]; then
+        addresses="$(ip -o -4 addr show)" || fail "ip addr show"
+        for addr in "$IP1" "$IP2"; do
+            dev="$(awk -v a="$addr" 'index($4,a "/")==1 {sub(/@.*/,"",$2);print $2}' <<< "$addresses")"
+            [ -z "$dev" ] || [ "$dev" = "$IFACE" ] || fail "$addr уже на $dev"
+        done
+    fi
+}
+apply_routes() {
+    if [ "$old_ip $old_dev $old_gw" != "$IP2 $IFACE $GW" ]; then
+        if [ "$snat" = yes ]; then iptables -t nat -D POSTROUTING "${old_nat[@]}"; fi
+        if [ "$rule" = yes ]; then ip -4 rule del priority 1000 from "$old_ip/32" table 100; fi
+        if [ "$route" = yes ]; then ip -4 route del default via "$old_gw" dev "$old_dev" src "$old_ip" table 100; fi
+        snat=no rule=no route=no
+    fi
+    if [ "$MODE" = dual ]; then
+        for addr in "$IP1" "$IP2"; do
+            if ! awk -v a="$addr" 'index($4,a "/")==1 {found=1} END{exit !found}' <<< "$addresses"; then
+                ip addr add "$addr/32" dev "$IFACE"
+            fi
+        done
+        [ "$route" = yes ] || ip -4 route add default via "$GW" dev "$IFACE" src "$IP2" table 100
+        [ "$rule" = yes ] || ip -4 rule add priority 1000 from "$IP2/32" table 100
+        [ "$snat" = yes ] || iptables -t nat -A POSTROUTING -o "$IFACE" -m conntrack --ctstate NEW \
+            -m comment --comment rw-secondary-ip -j SNAT --to-source "$IP2"
+        write_net "$OWNED"
+    elif [ -f "$OWNED" ]; then
+        rm -f "$OWNED"
+    fi
+}
+
+action="${1:---boot}"
+case "$action" in
+    --check|--apply|--install) candidate="${2:?net.env}" ;;
+    --boot) candidate="$CONF" ;;
+    *) fail "ожидается --check или --apply и путь к net.env" ;;
+esac
+legacy=no
+if [ -e "$HELPER" ]; then
+    digest="$(sha256sum "$HELPER")"
+    if [ "${digest%% *}" = c198bc10538cc15eb5f7dee33e045a83f5a4397551d4940144184d87e8fa0f20 ]; then
+        legacy=yes
+    elif ! grep -Fqx '# Remnawave network helper v2' "$HELPER"; then
+        fail "посторонний $HELPER"
+    fi
+fi
+if [ -e "$UNIT" ] && ! unit_file | cmp -s - "$UNIT"; then fail "посторонний $UNIT"; fi
+old_ip= old_dev= old_gw=
+if [ -f "$OWNED" ]; then
+    read_net "$OWNED"
+    [ "$MODE" = dual ] || fail "некорректный net.owned"
+    old_ip="$IP2" old_dev="$IFACE" old_gw="$GW"
+elif [ -f "$CONF" ]; then
+    read_net "$CONF"
+    if [ "$MODE" = dual ]; then
+        [ "$legacy" = yes ] && [ -f "$UNIT" ] || fail "нет подтверждения владельца прежней схемы"
+        old_ip="$IP2" old_dev="$IFACE" old_gw="$GW"
+    fi
+fi
+read_net "$candidate"
+old_nat=(-o "$old_dev" -m conntrack --ctstate NEW -m comment --comment rw-secondary-ip -j SNAT --to-source "$old_ip")
+snat=no rule=no route=no
+if [ "$MODE" = dual ] || [ -n "$old_ip" ]; then
+    inspect_routes
+    if [ "$legacy" = yes ] && [ -n "$old_ip" ] && [ "$snat" = no ] && { [ "$route" = yes ] || [ "$rule" = yes ]; }; then
+        fail "нет помеченного SNAT версии 1.3.5, проверьте владельца таблицы 100"
+    fi
+fi
+[ "$action" != --check ] || exit 0
+apply_routes
+[ "$action" != --boot ] || exit 0
+if [ "$action" = --install ]; then
+    install -m 0755 "$0" "$HELPER"
+fi
+write_net "$CONF"
+if [ "$MODE" = dual ]; then
+    if [ ! -f "$UNIT" ]; then
+        unit_file > "$UNIT"
+        chmod 644 "$UNIT"
+        systemctl daemon-reload
+    fi
+    systemctl enable --now rw-secondary-ip.service
+elif [ -f "$UNIT" ]; then
+    systemctl disable --now rw-secondary-ip.service
+    rm -f "$UNIT"
+    systemctl daemon-reload
+fi
+SCRIPT_EOF
+}
+
+network_candidate() {
+    if [ "$DUAL_IP" = yes ]; then
+        printf 'MODE=dual\nIP1=%s\nIP2=%s\nIFACE=%s\nGW=%s\n' "$IP1" "$IP2" "$IFACE" "$GW"
+    else
+        printf 'MODE=single\n'
+    fi
+}
+
+network_preflight() {
+    local stage="${1:-preview}" route
+    is_host_ipv4 "${PANEL_IP%/32}" || die "Для API необходим один IPv4 панели без подсети."
+    BIND_IP=0.0.0.0
+    if [ "$DUAL_IP" = yes ]; then BIND_IP="$IP1"; fi
+    if command -v ss >/dev/null; then
+        network_ports
+    elif [ "$stage" = preview ]; then
+        warn "Проверка портов отложена до установки iproute2."
+    else
+        die "Для проверки портов нужен ss (iproute2)."
+    fi
+    if [ "$SKIP_FIREWALL" != true ]; then
+        if command -v ufw >/dev/null && command -v ss >/dev/null; then
+            firewall_preflight
+        elif [ "$stage" = preview ]; then
+            warn "Проверка UFW и SSH отложена до установки пакетов."
+        else
+            die "Для настройки firewall нужны UFW и ss."
+        fi
+    fi
+    if [ "$DUAL_IP" = yes ] || [ -f "$STATE_DIR/net.owned" ] || grep -qx MODE=dual "$STATE_DIR/net.env" 2>/dev/null; then
+        if ! command -v ip >/dev/null || ! command -v iptables >/dev/null; then
+            [ "$stage" = preview ] || die "Нужны iproute2 и iptables."
+            warn "Проверка маршрутов отложена до установки пакетов."
+            return 0
+        fi
+    fi
+    if [ "$DUAL_IP" = yes ]; then
+        route="$(ip -o -4 route show default)" || die "Ошибка чтения маршрута по умолчанию."
+        IFACE="$(awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' <<< "$route")"
+        GW="$(awk 'NR==1 {for(i=1;i<NF;i++) if($i=="via") print $(i+1)}' <<< "$route")"
+        note "Два IP: настройка SNAT для новых исходящих соединений через $IFACE на всём сервере."
+    fi
+    network_helper | bash -s -- --check <(network_candidate) || die "Конфликт сетевой схемы."
 }
 
 # Сохраняем только булев DNS-флаг после успешной транзакции.
@@ -1670,6 +2035,7 @@ if [ -n "$PROFILE_FROM" ]; then
     [ -s "$PROFILE_FROM" ] || die "Файл --profile-from не найден или пуст."
     note "Источник ключей и тегов — предоставленный экспорт панели. Профиль в панели не изменится."
 fi
+network_preflight
 for k in NODE_PORT CONNECT_PORT PROFILE DOMAIN USE_DNS DUAL_IP AUTO_UPDATE ALERTS; do
     if [[ -v "OLD[$k]" && "${OLD[$k]}" != "${!k}" ]]; then note "$k   ${OLD[$k]} → ${!k}"; fi
 done
@@ -1701,16 +2067,6 @@ confirm_install
 begin_operation
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
-
-# На общем сервере сначала проверяем конфликт, только потом меняем конфиги.
-command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
-check_port_owner "$NODE_PORT" remnanode || die "API-порт $NODE_PORT занят другой службой или владелец неизвестен; нода не изменена."
-if [ "$USE_SELFSTEAL" = yes ]; then
-    command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
-    for _port in 80 "$SELFSTEAL_PORT"; do
-        check_port_owner "$_port" selfsteal || die "Порт $_port занят чужой службой или владелец неизвестен. Существующий Caddy не трогаю; объедините конфиги вручную."
-    done
-fi
 
 # ============================================================================
 # Проверка сети и DNS
@@ -1823,193 +2179,27 @@ apply_tuning
 # 6. Сеть: схема с одним или двумя IP
 # ============================================================================
 hdr "6. Сеть"
-BIND_IP="0.0.0.0"
-IFACE="$(ip -o route show default | awk '{print $5; exit}' || true)"
-GW="$(ip -o route show default | awk '{print $3; exit}' || true)"
-
-if [ "$DUAL_IP" = "yes" ]; then
-    IFACE="$(ip -o -4 addr show | awk -v ip="$IP1" 'index($4, ip "/")==1 {print $2; exit}')"
-    [ -n "${IFACE:-}" ] || IFACE="$(ip -o route show default | awk '{print $5; exit}')"
-    [ -n "${GW:-}" ] || GW="$(ip -o route show default | awk '{print $3; exit}')"
-    if [ -z "${IFACE:-}" ] || [ -z "${GW:-}" ]; then
-        die "Не удалось определить интерфейс/шлюз для второго IP"
-    fi
-    BIND_IP="$IP1"
-    ok "Вход: $IP1 → выход: $IP2 (интерфейс $IFACE, шлюз $GW)"
-
-    # Входной IP может быть докупленным адресом, ещё не назначенным на интерфейс.
-    # Снимаем маску, чтобы не испортить существующий адрес, и добавляем только
-    # если такого адреса на интерфейсе нет. На будущее это же делает и
-    # rw-secondary-ip.service при загрузке.
-    if ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qx "$IP1"; then
-        ok "IP входа $IP1 уже настроен на $IFACE"
-    else
-        if ip addr add "$IP1/32" dev "$IFACE" 2>/dev/null; then
-            ok "IP входа $IP1 добавлен на $IFACE"
-            ip route replace "$IP1" dev "$IFACE" scope link 2>/dev/null || true
-        else
-            warn "Не удалось добавить $IP1 на $IFACE — добавьте вручную"
-        fi
-    fi
-else
-    ok "Один IP: вход и выход через один адрес"
+network_preflight apply
+_net_tmp="$(mktemp "$STATE_DIR/network.XXXXXXXX")"
+network_helper > "$_net_tmp"
+if ! bash "$_net_tmp" --install <(network_candidate); then
+    rm -f "$_net_tmp"
+    die "Ошибка настройки маршрутов. Проверьте net.env, net.owned и ip rule."
 fi
-
-# Состояние схемы храним в отдельном файле: так меню `nodego` может менять
-# настройки без переустановки, а скрипт применения — читать их из одного места.
-cat > "$STATE_DIR/net.env" <<EOF
-# Схема сети Remnawave Node (меняется через nodego или повторной установкой)
-MODE=$([ "$DUAL_IP" = "yes" ] && echo dual || echo single)
-IP1=$IP1
-IP2=$IP2
-IFACE=$IFACE
-GW=$GW
-BIND_IP=$BIND_IP
-EOF
-chmod 600 "$STATE_DIR/net.env"
-
-# Скрипт применения универсальный (читает net.env), поэтому смена схемы
-# 1 IP ↔ 2 IP или обмен входа/выхода не требует переустановки.
-cat > /usr/local/sbin/rw-secondary-ip.sh <<'SCRIPT_EOF'
-#!/bin/bash
-# Применяет схему сети из /etc/remnawave-setup/net.env.
-#   dual   : вход на IP1, выход через IP2 (SNAT только для новых соединений)
-#   single : правила не добавляются, свои прежние снимаются
-set -uo pipefail
-
-CONF=/etc/remnawave-setup/net.env
-TABLE=100
-RULE_PRIO=1000
-log() { echo "[$(date '+%F %T')] $*"; }
-
-[ -f "$CONF" ] || { log "нет $CONF"; exit 1; }
-# shellcheck disable=SC1090
-. "$CONF"
-
-# --- снимаем ТОЛЬКО свои прежние правила (прошлый IP2 / прошлая схема) ------
-# На общем сервере рядом живут чужие policy-rule и SNAT соседнего проекта:
-# снимать «всё по table $TABLE» или «любой SNAT» нельзя — правило помечено
-# комментарием и фиксированным priority.
-while ip rule show 2>/dev/null | grep -q "^${RULE_PRIO}:"; do
-    ip rule del priority "$RULE_PRIO" 2>/dev/null || break
-done
-while read -r spec; do
-    [ -n "${spec:-}" ] || continue
-    # shellcheck disable=SC2086
-    iptables -t nat -D POSTROUTING $spec 2>/dev/null || true
-done < <(iptables -t nat -S POSTROUTING 2>/dev/null \
-         | grep -F -- 'rw-secondary-ip' \
-         | sed 's/^-A POSTROUTING //; s/"//g' || true)
-
-if [ "${MODE:-single}" != "dual" ]; then
-    log "режим single — правила сняты"
-    exit 0
-fi
-
-if [ -z "${IP2:-}" ] || [ -z "${IFACE:-}" ] || [ -z "${GW:-}" ]; then
-    log "в net.env не хватает IP2/IFACE/GW"
-    exit 1
-fi
-
-ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qx "${IP1:-}" \
-    || ip addr add "$IP1/32" dev "$IFACE" 2>/dev/null || true
-ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qx "$IP2" \
-    || ip addr add "$IP2/32" dev "$IFACE" 2>/dev/null || true
-ip rule add priority "$RULE_PRIO" from "$IP2/32" table "$TABLE"
-ip route replace default via "$GW" dev "$IFACE" src "$IP2" table "$TABLE"
-iptables -t nat -A POSTROUTING -o "$IFACE" -m conntrack --ctstate NEW \
-    -m comment --comment rw-secondary-ip -j SNAT --to-source "$IP2"
-log "dual: вход ${IP1:-?}, выход $IP2 ($IFACE via $GW)"
-SCRIPT_EOF
-chmod 0755 /usr/local/sbin/rw-secondary-ip.sh
-
-cat > /etc/systemd/system/rw-secondary-ip.service <<'EOF'
-[Unit]
-Description=Remnawave network scheme (1 or 2 IP)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/rw-secondary-ip.sh
-
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable rw-secondary-ip.service >/dev/null 2>&1 || true
-if systemctl restart rw-secondary-ip.service; then
-    ok "Схема сети применена (rw-secondary-ip.service)"
-else
-    warn "Не удалось применить схему — смотрите: journalctl -u rw-secondary-ip"
-fi
-
-if [ "$DUAL_IP" = "yes" ]; then
-    OUT_IP="$(curl -4 -fsS --max-time 10 --interface "$IP2" https://ifconfig.io 2>/dev/null || true)"
-    if [ "$OUT_IP" = "$IP2" ]; then
-        ok "Исходящий трафик идёт с $IP2"
-    elif [ -n "$OUT_IP" ]; then
-        warn "Исходящий IP = $OUT_IP (ожидался $IP2) — проверьте маршрут/SNAT"
-    else
-        warn "Не удалось проверить исходящий IP (нет сети или IP2 не поднят)"
-    fi
-fi
+rm -f "$_net_tmp"
+ok "Схема сети применена"
 
 # ============================================================================
 # 7. Firewall
 # ============================================================================
 hdr "7. Firewall"
-if [ "$SKIP_FIREWALL" = true ]; then
-    warn "Пропущено (--skip-firewall)"
-else
-    check_api_firewall || die "Нельзя гарантировать доступ к API только панели: исправьте конфликтующие правила UFW вручную."
-    SSH_PORTS="$(ssh_ports || true)"
-    if [ -z "$SSH_PORTS" ]; then
-        die "Не удалось определить SSH-порт(ы) — ufw не включаю, иначе можно потерять доступ. Проверьте вручную: sshd -T | grep '^port '"
-    fi
-    # Открываем каждый найденный порт: админ может ходить на любой из них.
-    for _p in $SSH_PORTS; do
-        ufw allow "$_p/tcp" comment 'SSH' >/dev/null
-    done
-    unset _p
-
-    if [ "$USE_SELFSTEAL" = "yes" ]; then
-        ufw allow 80/tcp comment 'ACME HTTP-01 + redirect' >/dev/null
-    fi
-
-    # Порт подключения — всем: на нём публичные inbound'ы (xHTTP, gRPC, TCP)
-    ufw allow "$CONNECT_PORT/tcp" comment "xray inbound $CONNECT_PORT" >/dev/null
-
-    # Hysteria2 — тот же порт по UDP (QUIC)
-    if [ "$HYSTERIA" = "yes" ]; then
-        ufw allow "$CONNECT_PORT/udp" comment "hysteria2 QUIC $CONNECT_PORT" >/dev/null
-    fi
-
-    # Порт ноды — только панели
-    ufw allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment "remnanode API $NODE_PORT" >/dev/null
-
-    ufw --force enable >/dev/null
-
-    # ufw перестраивает свои таблицы — на всякий случай применяем SNAT повторно
-    if [ "$DUAL_IP" = "yes" ]; then
-        if systemctl restart rw-secondary-ip.service >/dev/null 2>&1; then
-            note "SNAT переприменён после включения ufw"
-        fi
-    fi
-    ok "Правила добавлены:"
-    ufw status 2>/dev/null | sed -n '2,25p' | sed 's/^/    /' || true
+declare -f check_port_owner check_api_firewall hy2_ufw_status hy2_ufw_enable hy2_ufw_disable \
+    > /usr/local/sbin/rw-ufw.sh
+chmod 0644 /usr/local/sbin/rw-ufw.sh
+network_firewall
+if [ "$DUAL_IP" = yes ] && [ "$SKIP_FIREWALL" != true ]; then
+    /usr/local/sbin/rw-secondary-ip.sh || die "Не удалось проверить маршруты после включения UFW."
 fi
-
-# Проверка занятости портов до запуска контейнеров
-conflict=""
-for p in "$NODE_PORT" "$CONNECT_PORT"; do
-    [ -n "$p" ] || continue
-    if ss -tlnH "sport = :$p" 2>/dev/null | grep -q .; then
-        conflict="$conflict $p"
-    fi
-done
-[ -n "$conflict" ] && warn "Порты уже заняты:$conflict (проверьте перед стартом)"
 
 # ============================================================================
 # 8. Remnawave Node
