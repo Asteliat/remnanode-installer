@@ -456,13 +456,18 @@ load_conf
 [ -z "$IP2" ] || exit 81
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("некорректный IP2", result.stdout)
+        self.assertIn("некорректный IP2", result.stderr)
 
     def test_restore_index_is_decimal(self):
         body = r'''
 confirm() { return 1; }
 du() { echo 1M; }
-ls() { i=1; while [ "$i" -le 12 ]; do printf '/var/backups/remnanode/remnanode-%02d.tar.gz\n' "$i"; i=$((i+1)); done; }
+cat > "$ROOT/bin/rw-backup.sh" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = list ] || exit 0
+i=1; while [ "$i" -le 12 ]; do printf '/var/backups/remnanode/remnanode-%02d.tar.gz\n' "$i"; i=$((i+1)); done
+STUB
+chmod +x "$ROOT/bin/rw-backup.sh"
 restore_menu <<'INPUT'
 '''
         for choice, expected in (("010", "remnanode-10.tar.gz"), ("08", "remnanode-08.tar.gz"),
@@ -492,39 +497,56 @@ change_preset <<'INPUT'
                 result = self.run_shell(["change_preset"], body + choice + tail)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_hy_enable_generate_failure_rolls_back(self):
-        result = self.run_shell(["env_quote", "sed_repl", "set_answer", "hy_enable"], r'''
+    def test_hy_transition_failure_restores_profile_and_flags(self):
+        for command, profile, hy, fail in (("hy_enable", "xhttp", "no", "generate"),
+                                           ("hy_enable", "xhttp", "no", "firewall"),
+                                           ("hy_disable", "mixed", "yes", "firewall")):
+            with self.subTest(command=command, fail=fail):
+                body = f"PROFILE={profile}; HYSTERIA={hy}; FAIL={fail}\n" + r'''
 ANSWERS=$ROOT/state/answers.env
-printf "HYSTERIA='no'\n" > "$ANSWERS"
+CONFIGS_DIR=$STATE_DIR/configs
+printf "HYSTERIA='%s'\nPROFILE='%s'\n" "$HYSTERIA" "$PROFILE" > "$ANSWERS"
+cp "$ANSWERS" original
 USE_SELFSTEAL=yes; DOMAIN=node.example.com
-mkdir -p "$ROOT/bin" "$HY_CERT"
+mkdir -p "$CONFIGS_DIR" "$HY_CERT"
+printf 'old' > "$CONFIGS_DIR/profile"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$CERT_SYNC"; chmod +x "$CERT_SYNC"
+cp "$CERT_SYNC" "$ROOT/bin/rw-backup.sh"
 printf 'cert' > "$HY_CERT/fullchain.crt"; printf 'key' > "$HY_CERT/private.key"
-have() { return 1; }
-cfg_run() { return 26; }
-hy_enable
+ops_lock() { :; }
+cat > "$ROOT/bin/rw-ufw.sh" <<'EOF'
+hy2_ufw_enable() { return 23; }
+hy2_ufw_disable() { return 24; }
+EOF
+cfg_run() { echo new > "$CONFIGS_DIR/profile"; touch called; [ "$FAIL" != generate ]; }
+''' + command + r'''
 rc=$?
-[ "$rc" -ne 0 ] || exit 80
-[ "$HYSTERIA" = no ] || exit 81
-( . "$ANSWERS"; [ "$HYSTERIA" = no ] ) || exit 82
-! grep -q 'HYSTERIA=yes' "$ANSWERS" || exit 83
-''')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ERROR", result.stdout)
+[ "$rc" -ne 0 ] && [ -e called ] && cmp original "$ANSWERS" && grep -qx old "$CONFIGS_DIR/profile"
+'''
+                result = self.assert_shell(["env_quote", "sed_repl", "set_answer", "hy_change", command], body)
+                self.assertIn("ERROR", result.stdout)
 
-    def test_hy_disable_set_answer_failure_is_error(self):
-        result = self.run_shell(["hy_disable"], r'''
-HYSTERIA=yes; CONNECT_PORT=443; ANSWERS=$ROOT/state/answers.env
-have() { return 1; }
-cfg_run() { return 0; }
-set_answer() { return 33; }
-hy_disable
-rc=$?
-[ "$rc" -ne 0 ] || exit 80
-[ "$HYSTERIA" = yes ] || exit 81
+    def test_hy_only_and_legacy_refuse_blind_toggle(self):
+        self.assert_shell(["hy_disable"], "PROFILE=hy2; HYSTERIA=yes; hy_disable", 1)
+        self.assert_shell(["hy_enable"], "PROFILE=''; HYSTERIA=no; hy_enable", 1)
+
+    def test_confirm_retries_and_fails_closed(self):
+        self.assert_shell(["confirm"], r'''
+confirm "test" n <<<'oops
+да' || exit 80
+! confirm "test" y </dev/null || exit 81
+! confirm "test" n <<<"" || exit 82
+! confirm "test" y <<<"нет"
 ''')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("OK", result.stdout)
+
+    def test_masked_config(self):
+        result = self.assert_shell(["show_config"], r'''
+ANSWERS=$ROOT/state/answers.env
+printf 'SECRET_KEY=private123\nTG_TOKEN=private456\nTG_CHAT=private789\nNODE_PORT=1234\n' > "$ANSWERS"
+show_config <<<1
+''')
+        self.assertNotIn("private", result.stdout)
+        self.assertIn("NODE_PORT=1234", result.stdout)
 
     def test_doctor_propagates_healthcheck_failure(self):
         result = self.run_shell(["doctor"], r'''

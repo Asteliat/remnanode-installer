@@ -16,7 +16,8 @@ set -uo pipefail
 
 REPO_OWNER="Asteliat"
 REPO_NAME="remnanode-installer"
-REPO_BRANCH="main"
+REPO_BRANCH="codex/installer-v2-rc"
+NODEGO_VERSION="2.0.0-rc.1"
 RAW_BASE="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}"
 TEMPLATES_BASE="${RAW_BASE}/templates"
 
@@ -94,13 +95,17 @@ ask() { # ask VAR "текст" "дефолт"
 }
 
 confirm() { # confirm "текст" [y|n]
-    local __prompt="$1" __def="${2:-y}" __val="" __hint
-    if [ "$__def" = "y" ]; then __hint="Д/н"; else __hint="д/Н"; fi
-    read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF} [${__hint}]: ")" __val || true
-    case "${__val:-$__def}" in
-        y|Y|yes|д|Д|да|Да) return 0 ;;
-        *) return 1 ;;
-    esac
+    local __prompt="$1" __def="${2:-n}" __val="" __hint="y/N"
+    [ "$__def" != y ] || __hint="Y/n"
+    while read -r -p "${C_BLD}${__prompt}${C_OFF} [${__hint}]: " __val; do
+        __val="${__val:-$__def}"
+        case "${__val,,}" in
+            y|yes|д|да) return 0 ;;
+            n|no|н|нет) return 1 ;;
+            *) warn "Введите y или n. Можно ответить да или нет." ;;
+        esac
+    done
+    return 1
 }
 
 is_ipv4() {
@@ -167,7 +172,7 @@ load_conf() {
     MODE="single"; IP1=""; IP2=""; IFACE=""; GW=""; BIND_IP="0.0.0.0"
     PANEL_IP=""; NODE_PORT=""; USE_SELFSTEAL=""; DOMAIN=""; SELFSTEAL_PORT="9443"
     TEMPLATE=""; USE_DNS=""; AUTO_UPDATE=""
-    CONNECT_PORT=""; HYSTERIA="no"
+    CONNECT_PORT=""; HYSTERIA="no"; PROFILE=""; CERT_SOURCE=""
     XHTTP_PORT=""; GRPC_PORT=""; TCP_PORT=""
     ALERTS="no"; TG_TOKEN=""; TG_CHAT=""
     # shellcheck disable=SC1090
@@ -179,7 +184,7 @@ load_conf() {
     # В net.env мог остаться мусор от ручной правки или прежней версии;
     # кривой IP2 роняет rw-secondary-ip (ip addr add "$IP2/32") тихо, с exit 0.
     if [ -n "${IP2:-}" ] && ! is_host_ipv4 "$IP2"; then
-        warn "в net.env некорректный IP2 ($IP2) — схема «два IP» отключена"
+        warn "в net.env некорректный IP2 — схема «два IP» отключена" >&2
         IP2=""
         MODE="single"
     fi
@@ -213,7 +218,7 @@ caddy_running() { [ "$(docker inspect -f '{{.State.Running}}' selfsteal 2>/dev/n
 
 write_net_env() {
     mkdir -p "$STATE_DIR"
-    cat > "$NET_ENV" <<EOF
+    cat > "$1" <<EOF
 # Схема сети Remnawave Node (меняется через nodego или повторной установкой)
 MODE=$MODE
 IP1=$IP1
@@ -222,7 +227,7 @@ IFACE=$IFACE
 GW=$GW
 BIND_IP=$BIND_IP
 EOF
-    chmod 600 "$NET_ENV"
+    chmod 600 "$1"
 }
 
 sync_answers() { # держим answers.env согласованным с net.env
@@ -251,7 +256,7 @@ sed_repl() { # sed_repl <текст> — экранировать для пра�
 
 set_answer() { # set_answer KEY VALUE — значение переживает source, кавычка не рвёт файл
     local key="$1" val="${2-}" quoted="" repl=""
-    [ -f "$ANSWERS" ] || return 0
+    [ -f "$ANSWERS" ] || return 1
     quoted="$(env_quote "$val")" || return 1
     repl="$(sed_repl "$quoted")" || return 1
     if grep -q "^${key}=" "$ANSWERS"; then
@@ -263,25 +268,34 @@ set_answer() { # set_answer KEY VALUE — значение переживает 
 
 patch_caddy_bind() {
     [ -f "$CADDYFILE" ] || return 0
-    sed -i -E "s|^([[:space:]]*)bind .*|\1bind ${BIND_IP:-0.0.0.0}|" "$CADDYFILE" || true
+    sed -i -E "s|^([[:space:]]*)bind .*|\1bind ${BIND_IP:-0.0.0.0}|" "$CADDYFILE"
 }
 
-apply_net() {
-    write_net_env
-    patch_caddy_bind
-    if systemctl restart rw-secondary-ip.service 2>/dev/null; then
-        ok "правила применены (rw-secondary-ip)"
-    else
-        warn "не удалось перезапустить rw-secondary-ip — journalctl -u rw-secondary-ip"
-    fi
-    if [ "$USE_SELFSTEAL" = "yes" ] && [ -f "$SELFSTEAL_DIR/docker-compose.yml" ]; then
-        if docker restart selfsteal >/dev/null 2>&1; then
-            ok "Caddy перезапущен"
-        fi
-    fi
-    sync_answers
-    outbound_check
+ops_lock() {
+    exec 9>/run/lock/remnanode-ops.lock || return 1
+    flock -n 9 || { err "Другая операция уже выполняется"; return 1; }
+    export RW_LOCK_HELD=1
 }
+
+apply_net() (
+    local helper=/usr/local/sbin/rw-secondary-ip.sh candidate
+    if [ ! -x "$helper" ] || ! grep -Fxq '# Remnawave network helper v2' "$helper"; then
+        err "Обновите установщик для безопасной смены схемы сети"
+        exit 1
+    fi
+    ops_lock || exit 1
+    candidate="$(mktemp "$STATE_DIR/.net.XXXXXX")" || exit 1
+    trap 'rm -f -- "$candidate"' EXIT
+    write_net_env "$candidate" && "$helper" --check "$candidate" || exit 1
+    confirm "Изменить маршруты и привязку сайта? Возможен перерыв связи." n || exit 0
+    "$helper" --apply "$candidate" || { err "Схема сети не применена"; exit 1; }
+    sync_answers || { err "Не удалось обновить сохранённые ответы"; exit 1; }
+    if [ "$USE_SELFSTEAL" = yes ] && [ -f "$SELFSTEAL_DIR/docker-compose.yml" ]; then
+        if ! patch_caddy_bind || ! docker restart selfsteal >/dev/null; then err "Проверьте Caddy"; exit 1; fi
+    fi
+    ok "Схема сети применена"
+    outbound_check
+)
 
 outbound_check() {
     local ip=""
@@ -339,15 +353,13 @@ show_status() {
     else
         say "    selfsteal: выключен"
     fi
-    say "    подключение: порт ${CONNECT_PORT:-—}/tcp — xHTTP, gRPC, TCP"
-    if [ "$HYSTERIA" = "yes" ]; then
+    say "    профиль ${PROFILE:-не выбран} · порт клиентов ${CONNECT_PORT:-—}"
+    if [ "$HYSTERIA" = yes ]; then
         if ss -ulnH "sport = :${CONNECT_PORT:-443}" 2>/dev/null | grep -q .; then
-            say "    Hysteria2: UDP/${CONNECT_PORT} — слушается"
+            say "    UDP/$CONNECT_PORT слушается. Владельца проверит nodego doctor --full."
         else
-            say "    Hysteria2: UDP/${CONNECT_PORT} открыт в ufw, но инбаунда в профиле панели нет"
+            say "    UDP/$CONNECT_PORT не слушается. Проверьте назначение профиля в панели."
         fi
-    else
-        say "    Hysteria2: выключена (nodego → 3)"
     fi
     say "    готовые конфиги: $(configs_count) шт. в $CONFIGS_DIR"
     say "    ядро ноды: $(node_xray_version)"
@@ -600,7 +612,7 @@ toggle_autoupdate() {
             ok "автообновление выключено"
         fi
     else
-        if confirm "сейчас выключено. включить (ежедневно ~04:30)?" "y"; then
+        if confirm "сейчас выключено. включить (ежедневно ~04:30)?" "n"; then
             systemctl enable --now rw-node-update.timer >/dev/null 2>&1 || { err "таймер не включён"; pause; return 1; }
             set_answer AUTO_UPDATE "yes" || return 1
             ok "автообновление включено"
@@ -803,6 +815,7 @@ doctor() {
         rc=${PIPESTATUS[0]}   # pause и sed вернули бы свой статус, а не статус healthcheck
     else
         warn "healthcheck-скрипт не найден (/usr/local/sbin/rw-healthcheck.sh)"
+        rc=1
     fi
     say ""
     dim "последние события docker за сутки:"
@@ -1052,7 +1065,7 @@ backup_now() {
         pause; return 1
     fi
     local f
-    f="$(/usr/local/sbin/rw-backup.sh create 2>&1)" || { err "бэкап не создался"; pause; return 1; }
+    f="$(/usr/local/sbin/rw-backup.sh create)" || { err "бэкап не создался"; pause; return 1; }
     if [ -s "${f%%$'\n'*}" ] 2>/dev/null; then
         ok "создан: $f"
         say "  размер: $(du -h "$f" 2>/dev/null | cut -f1)"
@@ -1071,7 +1084,7 @@ restore_menu() {
     local dir="/var/backups/remnanode"
     local -a files=()
     local i choice
-    mapfile -t files < <(ls -1t "$dir"/remnanode-*.tar.gz 2>/dev/null || true)
+    mapfile -t files < <(/usr/local/sbin/rw-backup.sh list)
     if [ "${#files[@]}" -eq 0 ]; then
         warn "бэкапов нет ($dir)"
         pause; return 1
@@ -1091,15 +1104,19 @@ restore_menu() {
     fi
     local file="${files[$((choice-1))]}"
     say ""
+    /usr/local/sbin/rw-backup.sh verify "$file" || { err "Копия не прошла проверку"; pause; return 1; }
     warn "файлы будут перезаписаны из $(basename "$file")"
     if confirm "продолжить?" "n"; then
         if /usr/local/sbin/rw-backup.sh restore "$file"; then
             ok "восстановлено"
             if confirm "перезапустить службы сейчас?" "y"; then
-                systemctl restart rw-secondary-ip.service >/dev/null 2>&1 || { err "сеть не перезапущена"; pause; return 1; }
+                load_conf
+                if [ "$MODE" = dual ]; then
+                    warn "Проверьте адреса и примените схему сети отдельно в разделе «Дополнительно»."
+                fi
                 ( cd "$NODE_DIR" && docker compose up -d ) >/dev/null 2>&1 || { err "нода не запущена"; pause; return 1; }
                 if [ "$USE_SELFSTEAL" = yes ]; then
-                    docker restart selfsteal >/dev/null 2>&1 || { err "Caddy не перезапущен"; pause; return 1; }
+                    ( cd "$SELFSTEAL_DIR" && docker compose up -d --force-recreate ) || { err "Caddy не перезапущен"; pause; return 1; }
                 fi
                 ok "службы перезапущены"
             fi
@@ -1128,7 +1145,7 @@ write_alerts_env() {
 
 toggle_alerts() {
     hdr "Алерты в Telegram"
-    say "  сейчас: ${C_BLD}${ALERTS}${C_OFF}${TG_CHAT:+ (chat_id: $TG_CHAT)}"
+    say "  сейчас: ${C_BLD}${ALERTS}${C_OFF}"
     if [ "$ALERTS" = "yes" ]; then
         if confirm "выключить алерты?" "n"; then
             ALERTS="no"
@@ -1138,7 +1155,8 @@ toggle_alerts() {
     else
         if confirm "включить алерты?" "y"; then
             if [ -z "$TG_TOKEN" ]; then
-                ask TG_TOKEN "Токен бота (от @BotFather)" ""
+                read -rs -p "Токен бота от @BotFather (ввод скрыт) " TG_TOKEN || return 1
+                echo
             fi
             if [ -z "$TG_CHAT" ]; then
                 ask TG_CHAT "chat_id получателя" ""
@@ -1192,7 +1210,11 @@ show_config() {    hdr "Конфигурация"
     esac
     if [ -f "$f" ]; then
         echo
-        sed 's/^/  /' "$f"
+        awk '/^[A-Za-z_][A-Za-z_0-9]*=/ && $0 !~ /^(MODE|IP1|IP2|IFACE|GW|BIND_IP|DOMAIN|TEMPLATE|PANEL_IP|NODE_PORT|CONNECT_PORT|PROFILE|HYSTERIA|SELFSTEAL_PORT|USE_SELFSTEAL|CERT_SOURCE|USE_DNS|AUTO_UPDATE|ALERTS|SWAP_SIZE|SCHEMA)=/ {
+            sub(/=.*/, "=***")
+        }
+        /[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp]rivate[Kk]ey|[Pp]assword/ {print "  ***"; next}
+        {print "  " $0}' "$f"
         echo
     else
         warn "файл не найден: $f"
@@ -1205,7 +1227,7 @@ configs_refresh() {
     hdr "Обновить параметры конфигов"
     dim "  порт, Reality target и serverNames подтянутся из текущих настроек;"
     dim "  privateKey, shortIds и теги останутся прежними"
-    if cfg_run generate; then
+    if cfg_run generate --test; then
         cfg_run brief
     fi
     pause
@@ -1215,7 +1237,7 @@ configs_regen() {
     hdr "Перегенерировать конфиги"
     warn "privateKey, shortIds и теги станут новыми — профиль в панели надо обновить"
     if confirm "продолжить?" "n"; then
-        if cfg_run generate --force; then
+        if /usr/local/sbin/rw-backup.sh create && cfg_run generate --force --test; then
             cfg_run brief
         fi
     fi
@@ -1223,51 +1245,31 @@ configs_regen() {
 }
 
 menu_configs() {
+    local c selected=selected
+    [ -n "${PROFILE:-}" ] || selected=all
     while true; do
-        hdr "Готовые конфиги (порт ${CONNECT_PORT:-?})"
-        if [ "$HYSTERIA" = "yes" ]; then
-            say "  набор: xHTTP, gRPC, TCP, Hysteria2   •   каталог: $CONFIGS_DIR"
-            say "  hysteria2.json = hysteria (UDP) + xHTTP/Reality (TCP) для selfsteal"
-        else
-            say "  набор: xHTTP, gRPC, TCP   •   каталог: $CONFIGS_DIR"
-        fi
-        say ""
-        say "  ${C_BLD}1)${C_OFF} показать все конфиги"
-        say "  ${C_BLD}2)${C_OFF} xHTTP"
-        say "  ${C_BLD}3)${C_OFF} gRPC"
-        say "  ${C_BLD}4)${C_OFF} TCP"
-        if [ "$HYSTERIA" = "yes" ]; then
-            say "  ${C_BLD}5)${C_OFF} Hysteria2"
-        else
-            say "  ${C_BLD}5)${C_OFF} Hysteria2 — выключена"
-        fi
-        say "  ${C_BLD}6)${C_OFF} publicKey и shortIds (для ручных клиентов)"
-        say "  ${C_BLD}7)${C_OFF} обновить параметры (порт/домен, ключи сохраняются)"
-        say "  ${C_BLD}8)${C_OFF} перегенерировать (новые ключи, теги и shortIds)"
-        say "  ${C_BLD}9)${C_OFF} проверить через xray -test"
-        say "  ${C_BLD}0)${C_OFF} назад"
-        say ""
-        local c=""
-        read -r -p "$(echo -e "${C_BLD}Выбор: ${C_OFF}")" c || true
-        case "${c:-}" in
-            1) hdr "Все конфиги"; cfg_run show all; pause ;;
-            2) hdr "xHTTP"; cfg_run show xhttp; pause ;;
-            3) hdr "gRPC"; cfg_run show grpc; pause ;;
-            4) hdr "TCP"; cfg_run show tcp; pause ;;
-            5)
-                if [ "$HYSTERIA" = "yes" ]; then
-                    hdr "Hysteria2"; cfg_run show hysteria2
-                else
-                    warn "Hysteria2 выключена — включите её: главное меню → 3 → 2"
-                fi
-                pause
-                ;;
-            6) hdr "publicKey и shortIds"; cfg_run keys; pause ;;
-            7) configs_refresh ;;
-            8) configs_regen ;;
-            9) hdr "Проверка конфигов (xray -test)"; cfg_run test; pause ;;
+        hdr "Профиль · ${PROFILE:-не выбран}"
+        say "  1) Какие входы назначить в панели"
+        say "  2) Показать выбранный JSON для импорта (содержит закрытый ключ)"
+        say "  3) Проверить выбранный JSON в Xray"
+        say "  4) Hysteria2 — добавить к XHTTP или убрать из смешанного профиля"
+        say "  5) Открытые ключи и shortIds для ручной настройки"
+        say "  6) Обновить параметры с сохранением ключей"
+        say "  7) Заменить ключи — потребуется обновить профиль в панели"
+        say "  8) Файлы установки со скрытыми секретами"
+        say "  0) Назад"
+        read -r -p "Выбор " c || return
+        case "$c" in
+            1) cfg_run brief; pause ;;
+            2) if confirm "Показать секреты на этом экране?" n; then cfg_run show "$selected"; pause; fi ;;
+            3) cfg_run test "$selected"; pause ;;
+            4) menu_hysteria ;;
+            5) cfg_run keys; pause ;;
+            6) configs_refresh ;;
+            7) configs_regen ;;
+            8) show_config ;;
             0|"") return ;;
-            *) warn "нет такого пункта" ;;
+            *) warn "Нет такого пункта" ;;
         esac
     done
 }
@@ -1369,19 +1371,6 @@ menu_ports() {
 }
 
 # ----------------------------------------------------------------- Hysteria2
-ufw_drop_port() { # ufw_drop_port ПОРТ ПРОТОКОЛ (убирает все правила v4/v6)
-    local p="$1" proto="$2" num="" tries=0
-    while [ "$tries" -lt 5 ]; do
-        num="$(ufw status numbered 2>/dev/null \
-            | grep -E "\\] ${p}/${proto}([[:space:]]|$)" \
-            | head -n1 | sed -n 's/^\[[[:space:]]*\([0-9]*\)\].*/\1/p')"
-        [ -n "$num" ] || break
-        ufw --force delete "$num" >/dev/null 2>&1 || break
-        tries=$((tries + 1))
-    done
-    [ "$tries" -gt 0 ]
-}
-
 hy_short_status() {
     local udp="нет" cert="нет" state="выключена"
     if ufw status 2>/dev/null | grep -qE "^${CONNECT_PORT}/udp"; then udp="открыт"; fi
@@ -1407,63 +1396,70 @@ hy_status() {
     pause
 }
 
-hy_enable() {
-    hdr "Hysteria2: включить"
-    if [ "$USE_SELFSTEAL" != "yes" ] || [ -z "${DOMAIN:-}" ]; then
-        err "нужен selfsteal с доменом (сейчас: ${USE_SELFSTEAL:-нет}, домен '${DOMAIN:-—}')"
-        pause
-        return 1
+hy_change() (
+    local wanted="$1" next="$2" tmp ufw_helper=/usr/local/sbin/rw-ufw.sh
+    if [ ! -r "$ufw_helper" ] || [ ! -f "$ANSWERS" ]; then
+        err "Обновите установщик, чтобы проверить владельцев портов и правил UFW"
+        exit 1
     fi
-    if [ ! -x "$CERT_SYNC" ]; then
-        err "нет $CERT_SYNC — запустите установщик ещё раз"
-        pause
-        return 1
+    # shellcheck disable=SC1090
+    . "$ufw_helper" || exit 1
+    ops_lock || exit 1
+    if [ "$wanted" = yes ]; then
+        [ -n "$DOMAIN" ] && [ -x "$CERT_SYNC" ] && "$CERT_SYNC" &&
+            [ -s "$HY_CERT/fullchain.crt" ] && [ -s "$HY_CERT/private.key" ] ||
+            { err "Проверьте домен, сертификат и ключ"; exit 1; }
     fi
-    say "  синхронизирую сертификат…"
-    "$CERT_SYNC" | sed 's/^/  /' || { err "синхронизация сертификата не удалась"; pause; return 1; }
-    if [ ! -s "$HY_CERT/fullchain.crt" ]; then
-        err "сертификат не найден — selfsteal ещё не выпустил (проверьте: docker logs selfsteal)"
-        pause
-        return 1
-    fi
-    if have ufw; then
-        ufw allow "$CONNECT_PORT/udp" comment "hysteria2 QUIC $CONNECT_PORT" >/dev/null 2>&1 || { err "UDP не открыт"; pause; return 1; }
-        ok "UDP/$CONNECT_PORT открыт в ufw"
-    fi
-    local prev_hy="$HYSTERIA"
-    set_answer HYSTERIA yes || { err "не удалось сохранить HYSTERIA=yes в $ANSWERS"; pause; return 1; }
-    HYSTERIA="yes"
-    if ! cfg_run generate; then
-        # Без hysteria2.json флаг «включена» врёт: возвращаем прежнее значение.
-        if set_answer HYSTERIA "$prev_hy"; then
-            HYSTERIA="$prev_hy"
-        else
-            warn "не удалось вернуть HYSTERIA=$prev_hy — исправьте $ANSWERS вручную"
+    /usr/local/sbin/rw-backup.sh create || { err "Требуется исправная копия"; exit 1; }
+    tmp="$(mktemp -d "$STATE_DIR/.profile.XXXXXX")" || exit 1
+    cp -a "$ANSWERS" "$CONFIGS_DIR" "$tmp/" || exit 1
+    trap 'exit 1' INT TERM HUP
+    trap 'rc=$?
+        if [ "$rc" -ne 0 ]; then
+            err "Не удалось обновить профиль. Возвращаю прежние файлы."
+            mv "$CONFIGS_DIR" "$tmp/failed" && mv "$tmp/configs" "$CONFIGS_DIR" &&
+                mv "$tmp/answers.env" "$ANSWERS" || { err "Восстановите файлы из $tmp"; exit 1; }
         fi
-        err "генерация конфига не удалась — Hysteria2 не включена"
+        rm -rf -- "$tmp"' EXIT
+    if [ "$wanted" = yes ] && [ "${USE_SELFSTEAL:-no}" = yes ] && [ "${CERT_SOURCE:-none}" = none ]; then
+        set_answer CERT_SOURCE caddy || exit 1
+    fi
+    set_answer PROFILE "$next" && set_answer HYSTERIA "$wanted" &&
+        cfg_run generate --test || exit 1
+    if [ "$wanted" = yes ]; then
+        hy2_ufw_enable || { err "UFW не открыл UDP/$CONNECT_PORT"; exit 1; }
+    else
+        hy2_ufw_disable || { err "Не удалось удалить своё правило UFW. Проверьте UDP/$CONNECT_PORT."; exit 1; }
+    fi
+)
+
+hy_enable() {
+    if [ "$HYSTERIA" = yes ]; then note "Hysteria2 уже включена"; return 0; fi
+    if [ "${PROFILE:-}" != xhttp ]; then
+        err "Для смены транспорта используйте установщик и --profile-from с экспортом из панели"
         pause; return 1
     fi
-    cfg_run brief || return 1
-    ok "Hysteria2 включена: конфиг $CONFIGS_DIR/hysteria2.json"
-    note "дальше: вставьте его в Config Profile, включите в Squads и Hosts, перезапустите ноду"
+    if [ "$NODEGO_CLI" = false ]; then
+        confirm "Добавить Hysteria2 к XHTTP и открыть UDP/$CONNECT_PORT?" n || return 0
+    fi
+    hy_change yes mixed || { pause; return 1; }
+    load_conf
+    ok "Смешанный профиль подготовлен. Импортируйте его в панель и проверьте оба входа."
     pause
 }
 
 hy_disable() {
-    hdr "Hysteria2: выключить"
+    if [ "$HYSTERIA" = no ]; then note "Hysteria2 уже выключена"; return 0; fi
+    if [ "${PROFILE:-}" != mixed ]; then
+        err "Нельзя отключить единственный или неизвестный вход. Выберите профиль в установщике."
+        pause; return 1
+    fi
     if [ "$NODEGO_CLI" = false ]; then
-        confirm "закрыть UDP/$CONNECT_PORT и удалить конфиг?" "n" || return 0
+        confirm "Убрать Hysteria2 и своё правило UDP/$CONNECT_PORT? Останется XHTTP." n || return 0
     fi
-    if have ufw; then
-        if ufw_drop_port "$CONNECT_PORT" udp; then
-            ok "UDP/$CONNECT_PORT закрыт в ufw"
-        fi
-    fi
-    set_answer HYSTERIA no || { err "не удалось сохранить HYSTERIA=no в $ANSWERS — Hysteria2 остаётся включённой"; pause; return 1; }
-    HYSTERIA="no"
-    cfg_run generate >/dev/null 2>&1 || { err "обновление конфигов не удалось"; pause; return 1; }
-    ok "Hysteria2 выключена, конфиг hysteria2.json удалён"
-    note "не забудьте убрать hysteria-инбаунд из профиля панели"
+    hy_change no xhttp || { pause; return 1; }
+    load_conf
+    ok "Подготовлен профиль XHTTP. Обновите профиль в панели."
     pause
 }
 
@@ -1491,12 +1487,11 @@ hy_core() {
         confirm "обновить Docker-образ ноды до latest (с откатом при сбое)?" "y" || return 0
     fi
     local rc=0
-    if [ -x /usr/local/sbin/rw-node-update.sh ]; then
-        /usr/local/sbin/rw-node-update.sh | sed 's/^/  /'
-    else
-        ( cd "$NODE_DIR" && docker compose pull -q && docker compose up -d ) 2>&1 | sed 's/^/  /'
+    if [ ! -x /usr/local/sbin/rw-node-update.sh ]; then
+        err "Не найден обработчик обновления с откатом"
+        pause; return 1
     fi
-    rc=$?
+    /usr/local/sbin/rw-node-update.sh | sed 's/^/  /' || rc=$?
     if [ "$rc" -ne 0 ]; then err "обновление ядра не удалось"; pause; return "$rc"; fi
     say "  после обновления: $(node_xray_version)"
     note "свежий Xray умеет hysteria-инбаунд — ядро обновлено"
@@ -1505,8 +1500,10 @@ hy_core() {
 
 hy_test() {
     hdr "Hysteria2: проверка конфига (xray -test)"
-    if cfg_run test hysteria2; then
-        ok "конфиг hysteria2.json принимается ядром"
+    local selected=selected
+    [ -n "${PROFILE:-}" ] || selected=hysteria2
+    if cfg_run test "$selected"; then
+        ok "Выбранный профиль принят ядром"
     else
         warn "ядро не приняло конфиг — чаще всего нет сертификата ($HY_CERT) или Xray старый"
         note "обновить сертификат: пункт 4, ядро: пункт 5"
@@ -1550,7 +1547,7 @@ cli_hysteria() {
         off)    hy_disable ;;
         cert)   "$CERT_SYNC" ;;
         core)   hy_core ;;
-        test)   hdr "Hysteria2: проверка конфига (xray -test)"; cfg_run test hysteria2 ;;
+        test)   hy_test ;;
         *)
             err "hysteria: status | on | off | cert | core | test"
             exit 1
@@ -1679,17 +1676,14 @@ cli() {
         status)  load_conf; show_status ;;
         logs)    load_conf; docker logs --tail 100 remnanode 2>&1 ;;
         restart) load_conf; restart_node ;;
-        update)  load_conf; /usr/local/sbin/rw-node-update.sh ;;
-        doctor)  load_conf; /usr/local/sbin/rw-healthcheck.sh --report ;;
-        backup)  load_conf; /usr/local/sbin/rw-backup.sh create ;;
-        restore)
-            load_conf
-            shift
-            /usr/local/sbin/rw-backup.sh restore "${1:-}"
-            ;;
+        update)  shift; /usr/local/sbin/rw-node-update.sh "$@" ;;
+        doctor)  shift; /usr/local/sbin/rw-healthcheck.sh --report "$@" ;;
+        backup)  shift; /usr/local/sbin/rw-backup.sh "$@" ;;
+        restore) shift; /usr/local/sbin/rw-backup.sh restore "$@" ;;
+        fakedns) cat /usr/local/share/remnanode/FAKEDNS.md ;;
         alerts)
             load_conf
-            say "алерты: ${ALERTS}${TG_CHAT:+ (chat_id: $TG_CHAT)}"
+            say "алерты: ${ALERTS}"
             ;;
         net)     load_conf; shift; net_show ;;
         configs|config)
@@ -1755,18 +1749,19 @@ cli() {
             say "  nodego status          состояние контейнеров, служб и сети"
             say "  nodego logs            логи ноды"
             say "  nodego restart         перезапустить ноду"
-            say "  nodego update          обновить ноду (с откатом)"
+            say "  nodego update [rollback]  обновить образ или вернуть предыдущий"
             say "  nodego net             показать схему сети"
-            say "  nodego configs [тип]   готовые конфиги: xhttp|grpc|tcp|hysteria2|all"
+            say "  nodego configs [тип]   JSON с ключами · selected|xhttp|grpc|tcp|hysteria2|hy2|all"
             say "  nodego keys            publicKey и shortIds для ручных клиентов"
             say "  nodego ports           открытые порты в ufw"
             say "  nodego dns on|off      AdGuard: включить / восстановить исходный DNS"
             say "  nodego certsync        синхронизировать сертификат selfsteal → ноде"
             say "  nodego hysteria ...    status | on | off | cert | core | test"
             say "  nodego preset <имя>    сменить сайт-заглушку"
-            say "  nodego doctor          диагностика (7 проверок)"
-            say "  nodego backup          бэкап конфигов"
-            say "  nodego restore <файл>  восстановление из бэкапа"
+            say "  nodego fakedns         инструкция для клиента"
+            say "  nodego doctor [--strict] [--json] [--full]  диагностика, --full проверяет входы"
+            say "  nodego backup [create|list|verify ФАЙЛ]    копии и проверка состава"
+            say "  nodego restore ФАЙЛ [--dry-run]             восстановление или предпросмотр"
             say "  nodego alerts          статус алертов"
             say "  nodego swap [размер]   swap: состояние и пересоздание (auto | 1G | 2G)"
             say "  nodego check [что]     проверка сервера: ip | region | bench-ru | bench |"
@@ -1776,9 +1771,93 @@ cli() {
     esac
 }
 
+menu_section() {
+    local section="$1" choice
+    while true; do
+        load_conf
+        case "$section" in
+            1) hdr "Статус и диагностика"
+               say "  1) Локальная проверка API, профиля, DNS и ресурсов"
+               say "  2) После назначения в панели — дополнительно проверить входы"
+               say "  3) Контейнеры, память, диск и сеть"
+               say "  4) Журнал ноды"
+               say "  5) Журнал Caddy"
+               say "  6) Проверить исходящий IP" ;;
+            3) hdr "Домен и сертификаты"
+               say "  Домен ${DOMAIN:-не задан} · источник ${CERT_SOURCE:-не проверено}"
+               say "  1) Срок действия и состояние автоматической синхронизации"
+               say "  2) Синхронизировать сертификат и ключ для Hysteria2"
+               say "  3) Изменить сайт" ;;
+            4) hdr "Обновление и перезапуск"
+               say "  $(node_xray_version) · автоматическое обновление ${AUTO_UPDATE:-не проверено}"
+               dim "Смена образа или перезапуск прервёт текущие подключения."
+               say "  1) Обновить сейчас с автоматическим откатом при сбое API"
+               say "  2) Изменить расписание автоматических обновлений"
+               say "  3) Вернуться к предыдущему образу"
+               say "  4) Перезапустить ноду"
+               say "  5) Перезапустить Caddy"
+               say "  6) Перезапустить обе службы"
+               say "  7) Журнал обновлений" ;;
+            5) hdr "Копии и восстановление"
+               dim "Копии содержат ключи. Храните их в защищённом месте вне VPS."
+               say "  1) Создать и проверить локальную копию"
+               say "  2) Посмотреть состав, сравнить файлы и выбрать восстановление"
+               say "  3) Список копий" ;;
+            6) hdr "Дополнительно"
+               say "  1) Один или два IP — адреса входа и выхода"
+               say "  2) DNS сервера — включить AdGuard DoT или вернуть прежнюю настройку"
+               say "  3) FakeDNS — инструкция для клиента"
+               say "  4) Оповещения Telegram при изменении состояния"
+               say "  5) Порты и ручное управление UFW"
+               say "  6) Swap — проверить память и изменить размер"
+               say "  7) Внешние проверки и тесты производительности"
+               say "  8) Сохранённые профили gRPC, RAW и другие варианты" ;;
+        esac
+        say "  0) Назад"
+        read -r -p "Выбор " choice || return
+        case "$section.$choice" in
+            1.1) doctor ;;
+            1.2) /usr/local/sbin/rw-healthcheck.sh --report --full; pause ;;
+            1.3) show_status; pause ;;
+            1.4) logs_node ;;
+            1.5) logs_caddy ;;
+            1.6) outbound_check; pause ;;
+            3.1)
+                if [ -s "$HY_CERT/fullchain.crt" ]; then
+                    openssl x509 -in "$HY_CERT/fullchain.crt" -noout -dates -subject
+                else
+                    dim "Нет локальной копии. Проверьте выдачу сертификата и журнал Caddy."
+                fi
+                systemctl list-timers rw-cert-sync.timer --no-pager
+                pause ;;
+            3.2) hy_cert ;;
+            3.3) change_preset ;;
+            4.1) confirm "Обновить образ сейчас?" n && update_now ;;
+            4.2) toggle_autoupdate ;;
+            4.3) if confirm "Вернуть предыдущий образ? Проверьте также расписание." n; then cli update rollback; pause; fi ;;
+            4.4) confirm "Перезапустить ноду?" n && restart_node ;;
+            4.5) confirm "Перезапустить Caddy?" n && restart_caddy ;;
+            4.6) confirm "Перезапустить обе службы?" n && restart_all ;;
+            4.7) logs_update ;;
+            5.1) backup_now ;;
+            5.2) restore_menu ;;
+            5.3) cli backup list; pause ;;
+            6.1) menu_net ;;
+            6.2) toggle_dns ;;
+            6.3) cli fakedns; pause ;;
+            6.4) toggle_alerts ;;
+            6.5) menu_ports ;;
+            6.6) menu_swap ;;
+            6.7) menu_checks ;;
+            6.8) if confirm "Показать все локальные JSON вместе с закрытыми ключами?" n; then cfg_run show all; pause; fi ;;
+            *.0|*.) return ;;
+            *) warn "Нет такого пункта" ;;
+        esac
+    done
+}
+
 # ------------------------------------------------------------------- главное
 need_root
-load_conf
 
 if [ $# -gt 0 ]; then
     NODEGO_CLI=true
@@ -1787,66 +1866,24 @@ if [ $# -gt 0 ]; then
 fi
 
 while true; do
-    echo
-    say "${C_BLU}╔══════════════════════════════════════════════════════════╗${C_OFF}"
-    say "${C_BLU}║${C_OFF}  ${C_BLD}nodego${C_OFF} — управление Remnawave Node                  ${C_BLU}║${C_OFF}"
-    say "${C_BLU}╚══════════════════════════════════════════════════════════╝${C_OFF}"
-    net_state="$([ "$MODE" = dual ] && echo "2 IP: $IP1 → $IP2" || echo "1 IP: ${IP1:-?}")"
-    hy_state="$([ "$HYSTERIA" = "yes" ] && echo "Hy2 UDP/$CONNECT_PORT" || echo "Hy2 off")"
-    say "  нода: $(node_running && echo "${C_GRN}работает${C_OFF}" || echo "${C_RED}остановлена${C_OFF}")   |   сеть: $net_state   |   порт ${CONNECT_PORT:-?}   |   $hy_state"
-    say ""
-    say "  ${C_BLD}1)${C_OFF} Готовые конфиги: xHTTP, gRPC, TCP$([ "$HYSTERIA" = "yes" ] && echo ", Hysteria2")"
-    say "  ${C_BLD}2)${C_OFF} Порты: список / открыть новый с подписью / закрыть"
-    say "  ${C_BLD}3)${C_OFF} Hysteria2: статус, включить/выключить, сертификат, ядро"
-    say "  ${C_BLD}4)${C_OFF} Статус: контейнеры, службы, сеть, порты"
-    say "  ${C_BLD}5)${C_OFF} Логи ноды (live)"
-    say "  ${C_BLD}6)${C_OFF} Логи selfsteal (live)"
-    say "  ${C_BLD}7)${C_OFF} Лог автообновления"
-    say "  ${C_BLD}8)${C_OFF} Перезапустить ноду"
-    say "  ${C_BLD}9)${C_OFF} Перезапустить selfsteal"
-    say "  ${C_BLD}10)${C_OFF} Перезапустить всё"
-    say "  ${C_BLD}11)${C_OFF} Сеть: 1 IP / 2 IP, вход и выход"
-    say "  ${C_BLD}12)${C_OFF} Сменить сайт-заглушку"
-    say "  ${C_BLD}13)${C_OFF} Обновить ноду сейчас (с откатом)"
-    say "  ${C_BLD}14)${C_OFF} Проверить исходящий IP"
-    say "  ${C_BLD}15)${C_OFF} Показать конфигурацию"
-    say "  ${C_BLD}16)${C_OFF} Автообновление: включить/выключить"
-    say "  ${C_BLD}17)${C_OFF} DNS-фильтр AdGuard: включить/выключить"
-    say "  ${C_BLD}18)${C_OFF} Диагностика (doctor)"
-    say "  ${C_BLD}19)${C_OFF} Бэкап конфигов сейчас"
-    say "  ${C_BLD}20)${C_OFF} Восстановить из бэкапа"
-    say "  ${C_BLD}21)${C_OFF} Алерты Telegram: включить/выключить"
-    say "  ${C_BLD}22)${C_OFF} Проверка сервера: IP, бенчмарки, DPI"
-    say "  ${C_BLD}23)${C_OFF} Swap: состояние, пересоздать, размер"
-    say "  ${C_BLD}0)${C_OFF} Выход"
-    say ""
-    read -r -p "$(echo -e "${C_BLD}Выбор: ${C_OFF}")" choice || true
-    case "${choice:-}" in
-        1)  menu_configs ;;
-        2)  menu_ports ;;
-        3)  menu_hysteria ;;
-        4)  show_status; pause ;;
-        5)  logs_node ;;
-        6)  logs_caddy ;;
-        7)  logs_update ;;
-        8)  restart_node ;;
-        9)  restart_caddy ;;
-        10) restart_all ;;
-        11) menu_net ;;
-        12) change_preset ;;
-        13) update_now ;;
-        14) hdr "Исходящий IP"; outbound_check; pause ;;
-        15) show_config ;;
-        16) toggle_autoupdate ;;
-        17) toggle_dns ;;
-        18) doctor ;;
-        19) backup_now ;;
-        20) restore_menu ;;
-        21) toggle_alerts ;;
-        22) menu_checks ;;
-        23) menu_swap ;;
-        0|q|Q|"") say ""; dim "выход"; exit 0 ;;
-        *) warn "нет такого пункта" ;;
-    esac
     load_conf
+    last="не проверено"
+    if [ -r /var/lib/rw-healthcheck/last ] && read -r stamp result scope < /var/lib/rw-healthcheck/last; then
+        last="$stamp · $scope · $result"
+    fi
+    hdr "nodego $NODEGO_VERSION · ${PROFILE:-профиль не выбран} · $last"
+    say "  1) Статус и диагностика"
+    say "  2) Профиль"
+    say "  3) Домен и сертификаты"
+    say "  4) Обновление и перезапуск"
+    say "  5) Копии и восстановление"
+    say "  6) Дополнительно"
+    say "  0) Выход"
+    read -r -p "Выбор " choice || exit 0
+    case "$choice" in
+        2) menu_configs ;;
+        1|3|4|5|6) menu_section "$choice" ;;
+        0|q|Q|"") exit 0 ;;
+        *) warn "Нет такого пункта" ;;
+    esac
 done

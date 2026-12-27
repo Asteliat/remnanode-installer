@@ -222,6 +222,7 @@ class InstallerTests(unittest.TestCase):
     def test_update_failed_health_rolls_back_and_returns_failure(self):
         script = SOURCE.split("<<'EOS'\n", 1)[1].split('\nEOS', 1)[0]
         script = script.replace('DIR=/opt/remnanode', 'DIR=.').replace('LOG=/var/log/remnawave-update.log', 'LOG=./update.log')
+        script = script.replace('/run/lock/remnanode-ops.lock', './ops.lock')
         mocks = '''
             docker() {
                 echo "$*" >> calls

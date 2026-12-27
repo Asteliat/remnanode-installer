@@ -2681,28 +2681,33 @@ fi
 # ============================================================================
 # 11. Автообновление
 # ============================================================================
-hdr "11. Автообновление"
-if [ "$AUTO_UPDATE" = "yes" ]; then
+hdr "11. Ручное обновление и расписание"
     cat > /usr/local/sbin/rw-node-update.sh <<'EOS'
 #!/bin/bash
-# Обновляет Remnawave Node до latest. Если новый образ не поднялся — откат
-# на предыдущий (перетегируем старый image ID обратно в :latest).
+# Для CLI и таймера используется один механизм проверки и отката.
 set -uo pipefail
+umask 077
 DIR=/opt/remnanode
 LOG=/var/log/remnawave-update.log
 say() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
 cd "$DIR" || exit 1
 # Не допускаем одновременно ручное и плановое обновление.
-exec 9> .update.lock
+if [ "${RW_LOCK_HELD:-0}" != 1 ]; then exec 9>/run/lock/remnanode-ops.lock || exit 1; fi
 flock -n 9 || { say "обновление уже выполняется"; exit 1; }
 OLD_ID="$(docker inspect --format '{{.Image}}' remnanode 2>/dev/null || true)"
 OLD_REF="$(docker inspect --format '{{.Config.Image}}' remnanode 2>/dev/null || true)"
 NODE_PORT="$(sed -n 's/^NODE_PORT=//p' .env | tr -d '\"\047\r' | head -n1)"
 [[ "$NODE_PORT" =~ ^[0-9]+$ ]] || { say "неизвестен NODE_PORT"; exit 1; }
 [ -n "$OLD_ID" ] && [ -n "$OLD_REF" ] || { say "нет образа для отката"; exit 1; }
-# Отдельный тег удерживает старый образ; глобальный prune не трогает соседей.
-docker tag "$OLD_ID" remnawave/node:rollback >>"$LOG" 2>&1 || exit 1
+case "${1:-update}" in
+    update) ;;
+    rollback)
+        TARGET="$(docker image inspect -f '{{.Id}}' remnawave/node:rollback 2>/dev/null)" || exit 1
+        [[ "$TARGET" =~ ^sha256:[0-9a-f]{64}$ ]] || { say "нет образа для возврата"; exit 1; }
+        ;;
+    *) say "nodego update [rollback]"; exit 2 ;;
+esac
 
 check_port_owner() { # порт, контейнер
     local port="$1" container="$2" listeners pids pid owners listener
@@ -2734,29 +2739,44 @@ node_ready() {
     return 1
 }
 
-say "== pull =="
-if ! docker compose pull -q >>"$LOG" 2>&1; then
-    say "pull не удался — обновление пропущено"
-    exit 1
-fi
+start_image() (
+    local override
+    override="$(mktemp "$DIR/.rollback.XXXXXX.yml")" || exit 1
+    trap 'rm -f -- "$override"' EXIT
+    printf 'services:\n  remnanode:\n    image: %s\n' "$1" > "$override" || exit 1
+    docker compose -f docker-compose.yml -f "$override" up -d --pull never remnanode >>"$LOG" 2>&1 &&
+        node_ready && [ "$(docker inspect --format '{{.Image}}' remnanode)" = "$1" ]
+)
 
-say "== up =="
-if docker compose up -d remnanode >>"$LOG" 2>&1 && node_ready; then
-    say "== ok (Running + API) =="
-else
-    say "запуск/API не прошёл проверку — откатываю"
-    # Override по ID не зависит от mutable latest и не правит основной compose.
-    rollback="$(mktemp "$DIR/.rollback.XXXXXX.yml")" || exit 1
-    printf 'services:\n  remnanode:\n    image: %s\n' "$OLD_ID" > "$rollback"
-    if docker compose -f docker-compose.yml -f "$rollback" up -d --pull never remnanode >>"$LOG" 2>&1 && node_ready; then
-        say "старый образ восстановлен"
-        case "$OLD_REF" in *@*) : ;; *) docker tag "$OLD_ID" "$OLD_REF" >>"$LOG" 2>&1 || true ;; esac
-    else
-        say "ОШИБКА: откат не восстановил API; требуется ручная проверка"
+if [ "${1:-}" = rollback ]; then
+    say "Возвращаю предыдущий образ"
+    if start_image "$TARGET"; then
+        say "Предыдущий образ запущен. Перед обновлением проверьте тег в Compose и расписание."
+        exit 0
     fi
-    rm -f "$rollback"
-    exit 1
+else
+    say "== pull =="
+    docker compose pull -q remnanode >>"$LOG" 2>&1 || { say "pull не удался — обновление пропущено"; exit 1; }
+    NEW_REF="$(docker compose config --images remnanode 2>/dev/null || true)"
+    if [ -n "$NEW_REF" ] && [ "$(docker image inspect -f '{{.Id}}' "$NEW_REF" 2>/dev/null)" = "$OLD_ID" ]; then
+        say "Образ не изменился. Предыдущий образ сохранён."
+        exit 0
+    fi
+    # Отдельный тег удерживает старый образ до проверки результата.
+    docker tag "$OLD_ID" remnawave/node:rollback >>"$LOG" 2>&1 || exit 1
+    if docker compose up -d --pull never remnanode >>"$LOG" 2>&1 && node_ready; then
+        say "== ok (контейнер и API) =="
+        exit 0
+    fi
 fi
+say "Запуск или проверка API не удались. Возвращаю исходный образ."
+if start_image "$OLD_ID"; then
+    say "Старый образ восстановлен"
+    case "$OLD_REF" in *@*|sha256:*) : ;; *) docker tag "$OLD_ID" "$OLD_REF" >>"$LOG" 2>&1 || say "Проверьте тег Compose" ;; esac
+else
+    say "ОШИБКА: откат не восстановил API. Требуется ручная проверка."
+fi
+exit 1
 EOS
     chmod 0755 /usr/local/sbin/rw-node-update.sh
 
@@ -2785,6 +2805,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
     systemctl daemon-reload
+if [ "$AUTO_UPDATE" = "yes" ]; then
     systemctl enable --now rw-node-update.timer >/dev/null 2>&1 || die "Таймер автообновления не включился"
     ok "Нода обновляется автоматически (~04:30, лог /var/log/remnawave-update.log)"
 else
@@ -2826,8 +2847,24 @@ NODE_ENV=/opt/remnanode/.env
 STATE_DIR=/var/lib/rw-healthcheck
 STATE="$STATE_DIR/state"
 
-REPORT=false
-[ "${1:-}" = "--report" ] && REPORT=true
+REPORT=false; STRICT=false; JSON=false; FULL=false
+for opt in "$@"; do
+    REPORT=true
+    case "$opt" in
+        --report) ;;
+        --strict) STRICT=true ;;
+        --json) JSON=true ;;
+        --full) FULL=true ;;
+        *) echo "nodego doctor [--strict] [--json] [--full]" >&2; exit 2 ;;
+    esac
+done
+umask 077
+HYSTERIA=no; PROFILE=""; CONNECT_PORT=443; USE_SELFSTEAL=no; PANEL_IP=""
+warn() { :; }
+if [ -r /usr/local/sbin/rw-ufw.sh ]; then
+    # shellcheck disable=SC1091
+    . /usr/local/sbin/rw-ufw.sh
+fi
 
 ALERTS=no; TG_TOKEN=""; TG_CHAT=""
 MODE=single; IP1=""; IP2=""; DOMAIN=""; SELFSTEAL_PORT="9443"
@@ -2852,7 +2889,7 @@ problems=()
 
 run_check() { # run_check <key> <человеческое описание> <команда...>
     local key="$1" label="$2"; shift 2
-    if "$@"; then
+    if "$@" >/dev/null 2>&1; then
         RESULTS+=("$key|ok|$label")
     else
         RESULTS+=("$key|fail|$label")
@@ -2867,7 +2904,28 @@ c_container() {
 }
 
 c_port() {
-    ss -tlnH "sport = :$NODE_PORT" 2>/dev/null | grep -q .
+    local port="$1" proto="$2"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    ss "-${proto:0:1}lnH" "sport = :$port" | grep -q . && check_port_owner "$port" remnanode "$proto"
+}
+
+c_firewall() {
+    local rules
+    rules="$(LC_ALL=C ufw status verbose)" || return 1
+    grep -q '^Status: active' <<< "$rules" &&
+        awk -v p="$NODE_PORT/tcp" -v ip="$PANEL_IP" '$1==p && $2=="ALLOW" && $NF==ip {ok=1}
+            $1==p && $2=="ALLOW" && $4==ip {ok=1} END{exit !ok}' <<< "$rules" &&
+        check_api_firewall
+}
+
+c_profile() {
+    [ -n "$PROFILE" ] || return 1
+    /usr/local/sbin/rw-configs.sh test selected
+}
+
+c_dns() {
+    timeout 10 getent ahostsv4 example.com &&
+        timeout 10 docker exec remnanode sh -c 'getent ahostsv4 example.com || getent hosts example.com'
 }
 
 c_disk() {
@@ -2889,8 +2947,7 @@ c_outbound() {
     [ "$MODE" = "dual" ] && [ -n "${IP2:-}" ] || return 0
     local ip
     ip="$(curl -4 -fsS --max-time 8 --interface "$IP2" https://ifconfig.io 2>/dev/null || true)"
-    [ -z "$ip" ] && return 0
-    [ "$ip" = "$IP2" ]
+    [ -n "$ip" ] && [ "$ip" = "$IP2" ]
 }
 
 c_restarts() {
@@ -2901,48 +2958,70 @@ c_restarts() {
 }
 
 c_cert() {
-    [ -n "${DOMAIN:-}" ] || return 0
-    [ -d /opt/selfsteal ] || return 0
-    command -v openssl >/dev/null 2>&1 || return 0
-    local end days
-    end="$(echo | timeout 8 openssl s_client -servername "$DOMAIN" \
-            -connect "127.0.0.1:${SELFSTEAL_PORT:-9443}" 2>/dev/null \
-            | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)"
-    [ -n "$end" ] || return 0
-    days=$(( ( $(date -d "$end" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
-    [ "$days" -ge 7 ]
+    local dir=/opt/remnanode/cert crt key cert_pub key_pub
+    crt="$dir/fullchain.crt"; key="$dir/private.key"
+    [ -n "$DOMAIN" ] && [ -s "$crt" ] && [ -s "$key" ] || return 1
+    openssl x509 -in "$crt" -noout -checkend 604800 || return 1
+    openssl verify -verify_hostname "$DOMAIN" -untrusted "$crt" "$crt" || return 1
+    cert_pub="$(openssl x509 -in "$crt" -pubkey -noout)" || return 1
+    key_pub="$(openssl pkey -in "$key" -passin pass: -pubout)" || return 1
+    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
 }
 
-run_check container "контейнер ноды не запущен"               c_container
-run_check port      "порт ноды $NODE_PORT не слушается"      c_port
-run_check disk      "мало места на диске (<15%)"             c_disk
-run_check conntrack "таблица conntrack заполнена >70%"       c_conntrack
-run_check outbound  "исходящий IP не совпадает с $IP2"       c_outbound
-run_check restarts  "нода перезапускалась 5+ раз"            c_restarts
-run_check cert      "сертификат Caddy истекает (<7 дней)"    c_cert
+c_caddy() {
+    local end addr=127.0.0.1
+    if [ "$PROFILE" = hy2 ] && [ "$MODE" = dual ]; then addr="$IP1"; fi
+    end="$(timeout 8 openssl s_client -servername "$DOMAIN" -verify_hostname "$DOMAIN" -verify_return_error \
+            -connect "$addr:$SELFSTEAL_PORT" </dev/null | openssl x509 -noout -enddate | cut -d= -f2)" || return 1
+    [ -n "$end" ] && [ "$(date -d "$end" +%s)" -gt "$(($(date +%s) + 604800))" ]
+}
 
+run_check container "контейнер ноды не запущен" c_container
+run_check port "API не слушается или порт занят другой службой" c_port "$NODE_PORT" tcp
+run_check firewall "проверьте доступ к API только с адреса панели" c_firewall
+run_check profile "проверьте выбранный профиль и результат xray -test" c_profile
+run_check disk "на диске осталось менее 15%" c_disk
+run_check conntrack "таблица conntrack заполнена более чем на 70%" c_conntrack
+run_check restarts "контейнер перезапускался пять раз или больше" c_restarts
+run_check dns "проверьте DNS хоста и контейнера" c_dns
+[ "$MODE" != dual ] || run_check outbound "не подтверждён выход через второй IP" c_outbound
+[ "$USE_SELFSTEAL" != yes ] || run_check caddy "проверьте Caddy, домен и срок сертификата" c_caddy
+[ "$HYSTERIA" != yes ] || run_check cert "проверьте пару сертификат/ключ, домен и срок действия" c_cert
+if [ "$FULL" = true ]; then
+    [ "$PROFILE" = hy2 ] || run_check tcp "ожидается TCP-вход после назначения профиля в панели" c_port "$CONNECT_PORT" tcp
+    [ "$HYSTERIA" != yes ] || run_check udp "ожидается UDP-вход после назначения профиля в панели" c_port "$CONNECT_PORT" udp
+fi
+
+stamp="$(date -u '+%FT%TZ')"
+summary=ok
+[ "${#problems[@]}" -eq 0 ] || summary=fail
+scope=local; [ "$FULL" = false ] || scope=full
+mkdir -p "$STATE_DIR" || exit 1
+printf '%s %s %s\n' "$stamp" "$summary" "$scope" > "$STATE_DIR/last.$$" &&
+    mv -f "$STATE_DIR/last.$$" "$STATE_DIR/last" || exit 1
 if [ "$REPORT" = true ]; then
-    echo "=== healthcheck $(date '+%F %T') ==="
-    for line in "${RESULTS[@]}"; do
-        IFS='|' read -r key st label <<< "$line"
-        if [ "$st" = "ok" ]; then printf '  [ok]   %s\n' "$key"
-        else printf '  [FAIL] %s — %s\n' "$key" "$label"; fi
-    done
-    echo
-    echo "контейнер:   $(docker inspect -f '{{.State.Status}} (restarts: {{.RestartCount}})' remnanode 2>/dev/null || echo missing)"
-    echo "порт ноды:   $NODE_PORT"
-    echo "схема сети:  $MODE${IP2:+ ($IP1 → $IP2)}"
-    echo "диск:        $(df -h / | awk 'NR==2 {print $5" занято, "$4" свободно"}')"
-    if [ -r /proc/sys/net/netfilter/nf_conntrack_count ]; then
-        echo "conntrack:   $(cat /proc/sys/net/netfilter/nf_conntrack_count)/$(cat /proc/sys/net/netfilter/nf_conntrack_max)"
-    fi
-    [ -f /var/run/reboot-required ] && echo "требуется перезагрузка: да"
-    echo
-    if [ "${#problems[@]}" -eq 0 ]; then
-        echo "проблем не найдено"
+    if [ "$JSON" = true ]; then
+        # В JSON попадают только фиксированные имена и состояния проверок.
+        printf '{"time":"%s","status":"%s","scope":"%s","panel":"unverified","client":"unverified","checks":{' "$stamp" "$summary" "$scope"
+        sep=""
+        for line in "${RESULTS[@]}"; do
+            IFS='|' read -r key st _ <<< "$line"
+            printf '%s"%s":"%s"' "$sep" "$key" "$st"
+            sep=,
+        done
+        printf '}}\n'
     else
-        printf 'проблема: %s\n' "${problems[@]}"
+        printf 'Проверка %s · %s · API TCP/%s\n' "$stamp" "$scope" "$NODE_PORT"
+        for line in "${RESULTS[@]}"; do
+            IFS='|' read -r key st label <<< "$line"
+            if [ "$st" = ok ]; then printf '  [ok]   %s\n' "$key"
+            else printf '  [FAIL] %s — %s\n' "$key" "$label"; fi
+        done
+        echo "Панель и клиент не проверены. Назначьте профиль, затем проверьте подписку и выход через ноду."
+        [ "$FULL" = true ] || echo "После назначения проверьте порты командой nodego doctor --full --strict."
+        [ ! -f /var/run/reboot-required ] || echo "Требуется перезагрузка"
     fi
+    if [ "$STRICT" = true ] && [ "$summary" != ok ]; then exit 1; fi
     exit 0
 fi
 
@@ -2977,7 +3056,7 @@ done
 printf '%s' "$new_state" > "$STATE"
 
 if [ -n "$message" ]; then
-    tg_send "🖥 $(hostname) — нода
+    tg_send "Remnawave Node
 ${message}
 $(date '+%F %T')"
 fi
@@ -3012,56 +3091,276 @@ EOF
 # ================================================================ бэкапы ===
 cat > /usr/local/sbin/rw-backup.sh <<'BACKUP_EOF'
 #!/bin/bash
-# Бэкап конфигов Remnawave: create | list | restore <файл>
-set -uo pipefail
+# Список, проверка и восстановление используют один формат и одни пути.
+set -euo pipefail
+umask 077
+if [ "${RW_LOCK_HELD:-0}" != 1 ]; then exec 9>/run/lock/remnanode-ops.lock; fi
+flock -n 9 || { echo "Другая операция уже выполняется" >&2; exit 1; }
+exec python3 -I - "$@" <<'ARCHIVE_PY'
+from datetime import datetime
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
 
-DIR=/var/backups/remnanode
-KEEP=14
+ROOT = Path("/")
+DIR = ROOT / "var/backups/remnanode"
+STATE, NODE, SITE = "etc/remnawave-setup/", "opt/remnanode/", "opt/selfsteal/"
+ANSWERS = STATE + "answers.env"
+CONFIG = STATE + "configs/"
+BASE = {ANSWERS, NODE + ".env", NODE + "docker-compose.yml"}
+CADDY = {SITE + n for n in (".env", "docker-compose.yml", "Caddyfile")}
+ENV = {ANSWERS, STATE + "net.env", STATE + "alerts.env"}
+# Метки владения на другом сервере не дают права удалять его правила.
+LOCAL = {STATE + n for n in ("net.owned", "ufw-hy2.port", "managed.sha256", "tuning.previous")}
+FILES = BASE | CADDY | ENV | LOCAL
+TREES = (CONFIG, STATE + "dns-backup/", SITE + "html/", SITE + "ssl/", NODE + "cert/")
+PROFILE = {"xhttp": "xhttp", "mixed": "hysteria2", "hy2": "hy2", "grpc": "grpc", "tcp": "tcp"}
+KEYS = set("""SCHEMA VERSION PROFILE CERT_SOURCE CERT_DIR PANEL_IP PANEL_PORT NODE_PORT SECRET_KEY CONNECT_PORT
+HYSTERIA USE_SELFSTEAL DOMAIN SELFSTEAL_PORT TEMPLATE DUAL_IP IP1 IP2 USE_DNS AUTO_UPDATE SWAP_SIZE
+ALERTS TG_TOKEN TG_CHAT MODE IFACE GW BIND_IP GRPC_PORT TCP_PORT XHTTP_PORT NODE_IMAGE CADDY_IMAGE
+TUNING TUNE_VPS TUNE_SYSTEM DNS_PROVIDER USE_UFW""".split())
+META = "rw-manifest.json"
+LIMIT = 256 * 1024 * 1024
 
-create() {
-    mkdir -p "$DIR"
-    chmod 700 "$DIR"
-    local ts f
-    ts="$(date +%Y%m%d-%H%M%S)"
-    f="$DIR/remnawave-$ts.tar.gz"
-    tar czf "$f" --ignore-failed-read -C / \
-        etc/remnawave-setup \
-        opt/remnanode/.env \
-        opt/remnanode/docker-compose.yml \
-        opt/selfsteal/.env \
-        opt/selfsteal/Caddyfile \
-        opt/selfsteal/docker-compose.yml 2>/dev/null
-    if [ ! -s "$f" ]; then
-        echo "бэкап не создался" >&2
-        return 1
-    fi
-    chmod 600 "$f"
-    ls -1t "$DIR"/remnawave-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
-    echo "$f"
-}
 
-list() {
-    ls -1t "$DIR"/remnawave-*.tar.gz 2>/dev/null || echo "(бэкапов пока нет)"
-}
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
 
-restore() {
-    local f="${1:-}"
-    [ -n "$f" ] || { echo "укажите файл бэкапа" >&2; return 1; }
-    [ -f "$f" ] || { echo "нет файла: $f" >&2; return 1; }
-    tar xzf "$f" -C /
-    echo "восстановлено из $f"
-    echo "перезапустите службы: systemctl restart remnanode selfsteal"
-}
 
-case "${1:-create}" in
-    create)  create ;;
-    list)    list ;;
-    restore) shift; restore "${1:-}" ;;
-    -h|--help)
-        echo "rw-backup.sh [create|list|restore <файл>]"
-        ;;
-    *) echo "неизвестная команда: $1" >&2; exit 1 ;;
-esac
+def archives():
+    return sorted((p for p in DIR.glob("*.tar.gz") if not p.is_symlink() and p.is_file()
+                   and re.fullmatch(r"remna(?:wave|node)-[\w.-]+\.tar\.gz", p.name)),
+                  key=lambda p: p.stat().st_mtime_ns, reverse=True)
+
+
+def safe(name):
+    parts = name.split("/")
+    require(all(p not in ("", ".", "..") and "\\" not in p and ":" not in p
+                and p.isprintable() for p in parts), "Недопустимый путь")
+    dest = ROOT / name
+    require(not any(p.is_symlink() for p in [dest, *dest.parents]), "Символическая ссылка в пути")
+    return dest
+
+
+def parse_env(path):
+    values = {}
+    for line in path.read_text().splitlines():
+        if line.startswith("#") or not line:
+            continue
+        key, sep, value = line.partition("=")
+        require(key in KEYS and sep and key not in values and
+                re.fullmatch(r"'[^']*'|[a-zA-Z0-9._:/@+=,-]*", value), "Небезопасный формат " + path.name)
+        values[key] = value.strip("'")
+    return values
+
+
+def digest(path):
+    with path.open("rb") as f:
+        h = hashlib.sha256()
+        for block in iter(lambda: f.read(65536), b""):
+            h.update(block)
+        return h.hexdigest()
+
+
+def verify(archive, stage):
+    # Полное чтение gzip проверяет CRC и хвост до первой записи в рабочий каталог.
+    files, seen = {}, set()
+    with tempfile.TemporaryFile() as raw:
+        with gzip.open(archive, "rb") as source:
+            for chunk in iter(lambda: source.read(65536), b""):
+                require(raw.tell() + len(chunk) <= LIMIT, "Архив превышает 256 МиБ")
+                raw.write(chunk)
+        raw.seek(0)
+        with tarfile.open(fileobj=raw, mode="r:") as tar:
+            for m in tar:
+                name = m.name
+                safe(name)
+                require(name not in seen and len(seen) < 10000, "Повтор или слишком много файлов")
+                seen.add(name)
+                if m.isdir() and (name.startswith(TREES) or any(
+                        n.startswith(name + "/") for n in (*FILES, *TREES))):
+                    continue
+                require(m.isreg() and not m.issparse() and 0 <= m.size <= LIMIT
+                        and (name == META or name in FILES or name.startswith(TREES)),
+                        "Посторонний файл, ссылка или специальный объект")
+                dest = stage / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(m) as source, dest.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+                files[name] = digest(dest)
+    require(BASE <= files.keys(), "Нет answers.env, .env ноды или Compose")
+    for name in ENV & files.keys():
+        parse_env(stage / name)
+    conf = parse_env(stage / ANSWERS)
+    required = set(BASE)
+    if META in files:
+        files.pop(META)
+        meta = json.loads((stage / META).read_text())
+        require(meta["schema"] == 2 and files == meta["sha256"], "Неверная сумма или версия копии")
+    else:
+        require("SCHEMA" not in conf, "Нет манифеста версии 2")
+        print("Копия 1.3.5 без контрольных сумм. Проверьте ключи, содержимое сайта и сертификаты.")
+    if conf.get("PROFILE") or conf.get("SCHEMA"):
+        name = CONFIG + PROFILE[conf["PROFILE"]] + ".json"
+        required.add(name)
+        require(name in files and json.loads((stage / name).read_text())["inbounds"], "Нет входов профиля")
+        required.update({CONFIG + "meta.env", CONFIG + ".active"})
+        marker = json.loads((stage / CONFIG / ".active").read_text())
+        require(marker["mode"] == conf["PROFILE"] and marker["sha256"] == files[name],
+                "Профиль расходится с метаданными")
+        if conf["PROFILE"] in ("hy2", "mixed"):
+            required.update({NODE + "cert/fullchain.crt", NODE + "cert/private.key"})
+        if conf.get("USE_SELFSTEAL") == "yes":
+            required.update(CADDY | {SITE + "html/index.html"})
+    elif CONFIG + "meta.env" not in files:
+        print("В архиве отсутствуют метаданные ключей. Не создавайте новые до сверки с панелью.", file=sys.stderr)
+    for name in sorted(required):
+        require(name in files and (stage / name).stat().st_size, "Нет обязательного файла " + name)
+    return files
+
+
+def inspect(*args):
+    try:
+        return subprocess.check_output(args, timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def create():
+    names = {name for name in FILES if safe(name).is_file()}
+    dns_links = {}
+    for tree in TREES:
+        for path in safe(tree[:-1]).rglob("*"):
+            if path.is_symlink() and tree == STATE + "dns-backup/":
+                # Храним цель ссылки только как сведения для ручного восстановления.
+                dns_links[path.name] = os.readlink(path)
+                continue
+            name = path.relative_to(ROOT).as_posix()
+            if safe(name).is_file():
+                names.add(name)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    meta = {"schema": 2, "created": stamp, "dns_links": dns_links, "sha256": {n: digest(ROOT / n) for n in names},
+            "images": {n: inspect("docker", "inspect", "-f", "{{.Image}}", n)
+                       for n in ("remnanode", "selfsteal")},
+            "timers": {n: inspect("systemctl", "is-enabled", "rw-" + n + ".timer")
+                       for n in ("node-update", "backup", "healthcheck", "cert-sync")}}
+    with tempfile.TemporaryDirectory(dir=DIR) as tmp:
+        pending = Path(tmp) / "pending"
+        with tarfile.open(pending, "w:gz") as tar:
+            for name in sorted(names):
+                tar.add(ROOT / name, name, recursive=False)
+            entry = tarfile.TarInfo(META)
+            data = json.dumps(meta, sort_keys=True).encode()
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+        verify(pending, Path(tmp) / "check")
+        path = DIR / ("remnawave-" + stamp + ".tar.gz")
+        pending.chmod(0o600)
+        pending.replace(path)
+        for old in archives()[14:]:
+            old.unlink()
+        print(path)
+
+
+def publish(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+        tmp = Path(out.name)
+    try:
+        shutil.copyfile(source, tmp)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def restore(archive, apply):
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        files = verify(archive, stage)
+        changes = []
+        for name, checksum in sorted(files.items()):
+            dest = safe(name)
+            action = "добавить" if not dest.exists() else "заменить" if checksum != digest(dest) else "совпадает"
+            if name in LOCAL or name.startswith(STATE + "dns-backup/"):
+                action = "только для сверки"
+            elif action != "совпадает":
+                changes.append(name)
+            print(action, name)
+        # Исключаем устаревшие входы при возврате на другой режим.
+        obsolete = []
+        if CONFIG + ".active" in files:
+            for filename in set(PROFILE.values()):
+                name = CONFIG + filename + ".json"
+                if name not in files and safe(name).is_file():
+                    print("перенести в предыдущую копию", name)
+                    obsolete.append(name)
+        changes.extend(obsolete)
+        print("Проверено", datetime.now().isoformat(timespec="seconds"))
+        print("Используйте только доверенную копию. Сеть, снимок DNS, таймеры, образы и панель сверяются отдельно.")
+        if not apply or not changes:
+            return
+        saved = Path(tempfile.mkdtemp(prefix="before-restore-", dir=DIR))
+        for name in changes:
+            if safe(name).exists():
+                (saved / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / name, saved / name)
+        print("Прежние файлы сохранены в", saved)
+        done = []
+        try:
+            for name in changes:
+                done.append(name)
+                if name in obsolete:
+                    safe(name).unlink()
+                else:
+                    publish(stage / name, safe(name))
+        except BaseException:
+            for name in reversed(done):
+                if (saved / name).exists():
+                    publish(saved / name, safe(name))
+                else:
+                    safe(name).unlink(missing_ok=True)
+            raise
+        print("Файлы восстановлены. Проверьте Compose, сертификаты и перезапустите службы.")
+
+
+def main(args):
+    command = args[0] if args else "create"
+    if command == "list" and len(args) == 1:
+        for path in archives():
+            print(path)
+    elif command == "create" and len(args) <= 1:
+        DIR.mkdir(exist_ok=True, parents=True, mode=0o700)
+        DIR.chmod(0o700)
+        create()
+    elif (command in ("verify", "restore") and len(args) == 2) or (
+            command == "restore" and args[2:] == ["--dry-run"]):
+        apply = command == "restore" and len(args) == 2
+        if apply:
+            DIR.mkdir(exist_ok=True, parents=True, mode=0o700)
+        restore(Path(args[1]), apply)
+    else:
+        print("rw-backup.sh create | list | verify FILE | restore FILE [--dry-run]")
+        sys.exit(0 if command in ("-h", "--help") else 2)
+
+
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+try:
+    main(sys.argv[1:])
+except (Exception, KeyboardInterrupt) as exc:
+    reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+    sys.exit("Ошибка резервной копии. " + reason)
+ARCHIVE_PY
 BACKUP_EOF
 chmod 0755 /usr/local/sbin/rw-backup.sh
 
