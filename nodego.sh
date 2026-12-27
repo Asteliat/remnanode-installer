@@ -16,7 +16,7 @@ set -uo pipefail
 
 REPO_OWNER="Asteliat"
 REPO_NAME="remnanode-installer"
-REPO_BRANCH="codex/installer-v2-rc"
+REPO_BRANCH="main"
 NODEGO_VERSION="2.0.0-rc.1"
 RAW_BASE="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}"
 TEMPLATES_BASE="${RAW_BASE}/templates"

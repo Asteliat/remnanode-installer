@@ -2,7 +2,7 @@ name: Disposable installer rehearsal
 
 on:
   push:
-    branches: ['codex/installer-v2-rc']
+    branches: [main, 'codex/installer-v2-rc']
   workflow_dispatch:
 
 permissions:
