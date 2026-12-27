@@ -1,0 +1,32 @@
+[
+  {
+    "op": "test",
+    "path": "/inbounds/0/tag",
+    "value": "local-proxy"
+  },
+  {
+    "op": "add",
+    "path": "/fakedns",
+    "value": {"ipPool": "198.18.0.0/15", "poolSize": 4096}
+  },
+  {
+    "op": "add",
+    "path": "/dns/servers/-",
+    "value": {
+      "address": "fakedns",
+      "domains": ["full:probe.example.test"],
+      "skipFallback": true,
+      "finalQuery": true
+    }
+  },
+  {
+    "op": "add",
+    "path": "/inbounds/0/sniffing",
+    "value": {
+      "enabled": true,
+      "destOverride": ["fakedns"],
+      "metadataOnly": true,
+      "routeOnly": false
+    }
+  }
+]

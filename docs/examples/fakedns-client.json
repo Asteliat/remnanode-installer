@@ -1,0 +1,31 @@
+{
+  "dns": {
+    "servers": ["192.0.2.53"],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {
+      "tag": "local-proxy",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {"udp": true}
+    }
+  ],
+  "outbounds": [
+    {"tag": "no-egress", "protocol": "blackhole"},
+    {"tag": "dns-out", "protocol": "dns"}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["local-proxy"],
+        "network": "tcp,udp",
+        "port": 53,
+        "outboundTag": "dns-out"
+      }
+    ]
+  }
+}
