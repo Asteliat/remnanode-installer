@@ -147,13 +147,19 @@ jobs:
           done
           echo "inline JS ok: ${#files[@]} script(s)"
 
-      - name: Installer and nodego read the manifest
+      - name: Compare both embedded manifests with the exact source
         run: |
           set -euo pipefail
-          for f in install.sh nodego.sh; do
-            grep -q 'manifest.tsv' "$f" || { echo "::error::$f does not read templates/manifest.tsv"; exit 1; }
-          done
-          echo "manifest wiring ok"
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("templates/manifest.tsv").read_text(encoding="utf-8").strip()
+          for script, tag in [("install.sh", "PRESETS"), ("nodego.sh", "MANAGER_PRESETS")]:
+              source = Path(script).read_text(encoding="utf-8")
+              embedded = source.split(f"<<'{tag}'\n", 1)[1].split(f"\n{tag}\n", 1)[0]
+              if embedded != manifest:
+                  raise SystemExit(f"Run python3 tools/assemble.py to refresh {script}")
+              print(f"{script} embeds the complete site list")
+          PY
 
       - name: Embedded scripts are valid bash
         run: |
