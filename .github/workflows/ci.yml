@@ -158,11 +158,11 @@ jobs:
         run: |
           set -euo pipefail
           awk '/^[[:space:]]*cat (.* )?<<.*SCRIPT_EOF/{f=1;next} f&&/^SCRIPT_EOF$/{exit} f' install.sh > /tmp/secondary.sh
-          awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-node-update.sh/{f=1;next} f&&/^EOS$/{exit} f' install.sh > /tmp/update.sh
-          awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-healthcheck.sh/{f=1;next} f&&/^HEALTH_EOF$/{exit} f' install.sh > /tmp/health.sh
-          awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-backup.sh/{f=1;next} f&&/^BACKUP_EOF$/{exit} f' install.sh > /tmp/backup.sh
+          awk '/^[[:space:]]*cat <<.*EOS/{f=1;next} f&&/^EOS$/{exit} f' install.sh > /tmp/update.sh
+          awk '/^[[:space:]]*cat <<.*HEALTH_EOF/{f=1;next} f&&/^HEALTH_EOF$/{exit} f' install.sh > /tmp/health.sh
+          awk '/^[[:space:]]*cat <<.*BACKUP_EOF/{f=1;next} f&&/^BACKUP_EOF$/{exit} f' install.sh > /tmp/backup.sh
           awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-cert-sync.sh/{f=1;next} f&&/^CERT_SYNC_EOF$/{exit} f' install.sh > /tmp/certsync.sh
-          awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-configs.sh/{f=1;next} f&&/^CONFIGS_EOF$/{exit} f' install.sh > /tmp/rw-configs.sh
+          awk '/^[[:space:]]*cat <<.*CONFIGS_EOF/{f=1;next} f&&/^CONFIGS_EOF$/{exit} f' install.sh > /tmp/rw-configs.sh
           for pair in "/tmp/secondary.sh:secondary-ip" "/tmp/update.sh:update" "/tmp/health.sh:healthcheck" \
                       "/tmp/backup.sh:backup" "/tmp/certsync.sh:cert-sync" "/tmp/rw-configs.sh:configs"; do
             file="${pair%%:*}"
@@ -182,7 +182,7 @@ jobs:
       - name: Extract rw-configs.sh
         run: |
           set -euo pipefail
-          awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-configs.sh/{f=1;next} f&&/^CONFIGS_EOF$/{exit} f' install.sh > /tmp/rw-configs.sh
+          awk '/^[[:space:]]*cat <<.*CONFIGS_EOF/{f=1;next} f&&/^CONFIGS_EOF$/{exit} f' install.sh > /tmp/rw-configs.sh
           test -s /tmp/rw-configs.sh
           bash -n /tmp/rw-configs.sh
 
