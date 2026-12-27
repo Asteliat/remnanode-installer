@@ -1,59 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  Remnawave Node + Caddy Selfsteal — установщик "под ключ"
-# ============================================================================
-#  Что делает:
-#    1. ставит зависимости и Docker (официальный get.docker.com)
-#    2. тюнит систему под VPN-нагрузку (swap, nofile, sysctl, BBR+FQ, NTP, DNS)
-#    3. разворачивает Remnawave Node (/opt/remnanode) с вашими NODE_PORT и ключом
-#    4. разворачивает Caddy Selfsteal (/opt/selfsteal) с выбранным сайтом-заглушкой
-#    5. настраивает firewall: ОДИН порт подключения — всем, порт ноды — только панели
-#    6. создаёт systemd-юниты автозапуска (docker compose)
-#    7. готовит готовые конфиги для панели: xHTTP, gRPC, TCP (+ Hysteria2)
-#    8. проверяет результат и печатает, что осталось сделать в панели
-#
-#  Быстрый старт:
-#    bash <(curl -fsSL https://raw.githubusercontent.com/Asteliat/remnanode-installer/main/install.sh)
-#
-#  Неинтерактивный режим:
-#    ... install.sh --yes --node-port 2222 --panel-ip 1.2.3.4 --secret-key KEY \
-#                   --connect-port 443 --domain vpn.example.com --template shop
-#
-#  Порты: спрашивается ОДИН порт подключения — на нём работают xHTTP, gRPC и TCP.
-#  Какой именно inbound какого типа — установщику не важно: важны firewall и
-#  готовые конфиги. Отдельно спрашивается порт ноды (внутренний API), и только
-#  после него — IP панели, которой этот порт открывается.
-#
-#  Hysteria2 (UDP на том же порту) — по желанию: ставится вместе с нодой и
-#  selfsteal, сертификат для TLS забирается у Caddy. Позже включить/выключить,
-#  обновить сертификат или ядро можно в меню `nodego`.
-#
-#  Схемы с IP:
-#    1 IP  — вход и выход через один адрес (обычная схема)
-#    2 IP  — клиенты входят на IP1, в интернет нода выходит через IP2
-#            (policy routing + SNAT только для NEW-соединений,
-#            чтобы не ломать ответы на входящие)
-#            IP1 можно указать вручную (--ip1) — например, докупленный адрес,
-#            тогда он задаётся вопросом и при необходимости назначается на
-#            интерфейс; автоопределённый IP сервера показывается как подсказка.
-#
-#  Дополнительно скрипт спрашивает:
-#    * порт ноды и IP панели — порт ноды откроется только этому адресу
-#      (порт веб-панели не спрашивается: нода пассивна, соединение всегда
-#       панель → нода; необязательная проверка — ключом --panel-port)
-#    * один порт подключения (xHTTP/gRPC/TCP) и Hysteria2 (UDP на нём же)
-#    * DNS-фильтрацию AdGuard (блокировка рекламы/трекеров, DoT)
-#    * автообновление ноды (systemd-таймер + откат при неудаче)
-#    * алерты в Telegram (healthcheck)
-#
-#  Перед установкой проверяется сеть: внешний IP, A-запись домена,
-#  доступность ACME (Let's Encrypt / ZeroSSL), GitHub raw и Docker Hub.
-#  Отключить: --skip-netcheck
-# ============================================================================
+# Remnanode Installer. Локальная подготовка, профиль панели и отдельная проверка клиента.
+# Варианты установки и флаги доступны через --help.
 
 set -euo pipefail
 
-VERSION="1.3.6"
+VERSION="1.4.0-dev"
 
 REPO_OWNER="Asteliat"
 REPO_NAME="remnanode-installer"
@@ -88,31 +40,61 @@ IP1="${IP1:-}"                  # основной IP (определяется 
 IP2="${IP2:-}"                  # дополнительный/выходной IP
 
 # --- дополнительные опции ---------------------------------------------------
-USE_DNS="${USE_DNS:-yes}"           # AdGuard DoT (блокировка рекламы)
-AUTO_UPDATE="${AUTO_UPDATE:-yes}"   # автообновление ноды через systemd-таймер
+USE_DNS="${USE_DNS:-no}"           # AdGuard DoT (блокировка рекламы)
+AUTO_UPDATE="${AUTO_UPDATE:-no}"   # автообновление ноды через systemd-таймер
 ALERTS="${ALERTS:-no}"              # алерты в Telegram
 TG_TOKEN="${TG_TOKEN:-}"
 TG_CHAT="${TG_CHAT:-}"
 
 ASSUME_YES=false
-SKIP_TUNING=false
 SKIP_FIREWALL=false
 SKIP_NETCHECK=false
-UPGRADE_SYSTEM=false   # обновление всех пакетов — только по явному запросу
-SWAP_ONLY=false        # --swap-only: показать/пересоздать swap и выйти
+UPGRADE_SYSTEM=false
+SWAP_ONLY=false
+DRY_RUN=false
+MANAGER_ONLY=false
+ADVANCED=false
+LOG_ACTIVE=false
+PROFILE=""
+PROFILE_FROM=""
+CERT_DIR=""
+CERT_SOURCE=none
+TUNING=system
+SWAP_EXPLICIT=false
+SCHEMA=0
+declare -A EXPLICIT=()
+declare -A OLD=()
 
-# Ответы прошлого запуска читаем ДО разбора флагов — чтобы флаги имели приоритет.
+# Only accept the scalar format produced by env_quote. Never source imported state.
+load_answers() {
+    local row key raw value
+    while IFS= read -r row || [ -n "$row" ]; do
+        case "$row" in ''|\#*) continue ;; esac
+        key="${row%%=*}"
+        raw="${row#*=}"
+        case "$key" in
+            SCHEMA|PROFILE|PANEL_IP|PANEL_PORT|NODE_PORT|SECRET_KEY|CONNECT_PORT|HYSTERIA|USE_SELFSTEAL|DOMAIN|SELFSTEAL_PORT|TEMPLATE|DUAL_IP|IP1|IP2|USE_DNS|AUTO_UPDATE|SWAP_SIZE|ALERTS|TG_TOKEN|TG_CHAT|CERT_DIR|CERT_SOURCE|XHTTP_PORT|GRPC_PORT|TCP_PORT) ;;
+            *) continue ;;
+        esac
+        case "$raw" in
+            \'*\') value="${raw:1:${#raw}-2}" ;;
+            *[!a-zA-Z0-9._:/@+=-]*) echo "Невозможно прочитать сохранённое поле $key" >&2; return 1 ;;
+            *) value="$raw" ;;
+        esac
+        [[ "$value" != *"'"* && "$value" != *'$'* && "$value" != *'`'* && "$value" != *\\* ]] || {
+            echo "Небезопасный формат поля $key" >&2; return 1
+        }
+        OLD[$key]="$value"
+        if [ "$RECONFIGURE" = false ]; then printf -v "$key" '%s' "$value"; fi
+    done < "$ANSWERS_FILE"
+}
+
+RECONFIGURE=false
 for _arg in "$@"; do
-    case "$_arg" in
-        --yes|-y)      _PRE_YES=true ;;
-        --reconfigure) _PRE_RECONF=true ;;
-    esac
+    case "$_arg" in --reconfigure) RECONFIGURE=true ;; esac
 done
-if [ "${_PRE_YES:-false}" = true ] && [ "${_PRE_RECONF:-false}" = false ] && [ -f "$ANSWERS_FILE" ]; then
-    # shellcheck disable=SC1090
-    . "$ANSWERS_FILE"
-fi
-unset _arg _PRE_YES _PRE_RECONF 2>/dev/null || true
+if [ -f "$ANSWERS_FILE" ] && [ -r "$ANSWERS_FILE" ]; then load_answers; fi
+unset _arg
 
 # --------------------------------------------------------------------- args
 usage() {
@@ -122,6 +104,21 @@ Remnawave Node + Caddy selfsteal — установщик
 Запуск:
   bash install.sh                 интерактивно
   bash install.sh --yes ...       неинтерактивно (флаги ниже)
+
+Сначала выберите режим
+  --profile xhttp        XHTTP REALITY по TCP (обычный вариант)
+  --profile mixed        XHTTP REALITY и Hysteria2 на одном номере порта
+  --profile hy2          Только Hysteria2 по UDP
+  --profile grpc|tcp     Альтернативы XHTTP для совместимости
+  --profile-from FILE    Активный JSON из панели для сохранения ключей при миграции
+  --cert-dir DIR         Внешний fullchain.crt и private.key для HY2. Продление у владельца
+  --secret-key-file FILE Прочитать ключ из защищённого файла, без вывода в терминал
+  --dry-run              Показать план без изменений, ключ не требуется
+  --manager-only         Обновить только инструменты управления существующей ноды
+  --advanced             Дополнительные вопросы о портах, DNS, сайте и расписании
+  --tuning system|auto   Сохранить ОС или применить рекомендации для выделенного VPS
+  --tune LIST            Вручную выбрать buffers,bbr,fq,mtu,conntrack через запятую
+  --fakedns              Объяснение клиентского FakeDNS без изменения подписки
 
 Основные флаги:
   --node-port PORT       порт ноды (внутренний API, по умолчанию 2222)
@@ -166,23 +163,41 @@ Remnawave Node + Caddy selfsteal — установщик
 
   Устаревшие флаги --xhttp-port / --grpc-port / --tcp-port (раньше было три
   отдельных порта) принимаются и задают общий --connect-port.
-  Сами inbound'ы настраиваются в панели — установщику важен только firewall.
+  Готовый JSON импортируется в Config Profile. Проверка клиента выполняется отдельно.
 
-Примеры:
-  bash install.sh
-  bash install.sh --yes --node-port 2222 --panel-ip 1.2.3.4 --secret-key KEY \
-      --connect-port 443 --hysteria yes \
-      --domain vpn.example.com --template shop --two-ip --ip2 5.6.7.8
+Примеры
+  bash install.sh --dry-run --yes --panel-ip 192.0.2.10 --domain vpn.example.com
+  bash install.sh --profile mixed --secret-key-file /root/node.key
 USAGE
 }
 
 while [[ $# -gt 0 ]]; do
+    EXPLICIT["$1"]=1
     case "$1" in
+        --profile) PROFILE="${2:?}"; shift ;;
+        --profile-from) PROFILE_FROM="${2:?}"; shift ;;
+        --cert-dir) CERT_DIR="${2:?}"; shift ;;
+        --secret-key-file)
+            [ -r "${2:?}" ] || { echo "Не удаётся прочитать ключ" >&2; exit 1; }
+            SECRET_KEY="$(cat -- "$2")"; shift ;;
+        --dry-run) DRY_RUN=true ;;
+        --manager-only) MANAGER_ONLY=true ;;
+        --advanced) ADVANCED=true ;;
+        --tuning) TUNING="${2:?}"; shift ;;
+        --tune) TUNING="manual:${2:?}"; shift ;;
+        --fakedns)
+            cat <<'HELP_DNS'
+FakeDNS работает в клиенте. Приложение получает временный IP, а ядро
+восстанавливает домен до отправки трафика. DNS VPS остаётся отдельной настройкой.
+Читайте docs/FAKEDNS.md или запустите nodego fakedns. Не добавляйте fakedns
+в поле с IP-адресом DNS. Проверяйте сначала одну тестовую подписку.
+HELP_DNS
+            exit 0 ;;
         --yes|-y)          ASSUME_YES=true ;;
         --reconfigure)     : ;;   # учтён на этапе пред-сканирования аргументов
-        --skip-tuning)     SKIP_TUNING=true ;;
+        --skip-tuning)     TUNING=system ;;
         --upgrade-system)  UPGRADE_SYSTEM=true ;;
-        --swap-size)       SWAP_SIZE="${2:?}"; shift ;;
+        --swap-size)       SWAP_EXPLICIT=true; SWAP_SIZE="${2:?}"; shift ;;
         --swap-only)       SWAP_ONLY=true ;;
         --skip-firewall)   SKIP_FIREWALL=true ;;
         --skip-netcheck)   SKIP_NETCHECK=true ;;
@@ -250,7 +265,7 @@ if [ -z "${CONNECT_PORT:-}" ]; then
     unset _legacy_port 2>/dev/null || true
 fi
 CONNECT_PORT="${CONNECT_PORT:-443}"
-HYSTERIA="$(norm_yn "${HYSTERIA:-yes}")"
+HYSTERIA="$(norm_yn "${HYSTERIA:-no}")"
 
 # ------------------------------------------------------------------ helpers
 if [ -t 1 ]; then
@@ -260,16 +275,16 @@ else
     C_RED=''; C_GRN=''; C_YEL=''; C_BLU=''; C_DIM=''; C_BLD=''; C_OFF=''
 fi
 
-log()  { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE" 2>/dev/null || true; }
+log()  { [ "$LOG_ACTIVE" = true ] || return 0; echo "[$(date '+%F %T')] $*" >> "$LOG_FILE" 2>/dev/null || true; }
 say()  { echo -e "$*"; log "$(echo -e "$*" | sed 's/\x1b\[[0-9;]*m//g')"; }
-hdr()  { echo; say "${C_BLU}=== $* ===${C_OFF}"; }
+hdr()  { echo; say "${C_BLU}=== $* ===${C_OFF}"; stage_tip "$*"; }
 ok()   { say "  ${C_GRN}[ok]${C_OFF} $*"; }
 warn() { say "  ${C_YEL}[!!]${C_OFF} $*"; }
 err()  { say "  ${C_RED}[xx]${C_OFF} $*"; }
 note() { say "  ${C_DIM}$*${C_OFF}"; }
 die()  { err "$*"; exit 1; }
 
-is_port() { [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+is_port() { [[ "${1:-}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
 is_ipv4() {
     local ip="${1%/*}"
@@ -541,7 +556,7 @@ swap_section() {
                     say "  сейчас: swap ${CUR_SWAP_MB} МБ (${SWAP_DEV:-?}), занято ${SWAP_USED_MB} МБ"
                     say "  по плану: swap ${SWAP_TARGET} МБ"
                     SWAP_RESIZE=""
-                    ask_yesno SWAP_RESIZE "Пересоздать swap под размер сервера?" "д"
+                    ask_yesno SWAP_RESIZE "Пересоздать swap под размер сервера?" n
                     [ "$SWAP_RESIZE" = "no" ] && _do_swap=false
                 fi
                 unset _avail_mb 2>/dev/null || true
@@ -627,7 +642,7 @@ ask() { # ask VAR "текст" "дефолт"
     else
         read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF}: ")" __val || die "Ввод завершён. Операция отменена."
     fi
-    printf -v "$__var" '%s' "$__val"
+    printf -v "$__var" '%s' "${__val%$'\r'}"
 }
 
 ask_yesno() { # ask_yesno VAR "текст" default(y/n)
@@ -743,7 +758,7 @@ rollback_node() {
 start_node() {
     (
         cd "$NODE_DIR" || exit 1
-        compose pull -q || warn "образ не скачался — пробую локальный"
+        if [ ! -e .installed ] && ! docker inspect remnanode >/dev/null 2>&1; then compose pull -q || warn "образ не скачался — пробую локальный"; fi
         compose up -d || exit 1
     ) || return 1
     wait_service remnanode "$NODE_PORT"
@@ -1126,172 +1141,370 @@ net_check() {
 }
 
 # ============================================================================
-# 0. Preflight
-# ============================================================================
-say ""
-say "${C_BLD}Remnawave Node + Caddy Selfsteal installer v$VERSION${C_OFF}"
-say "${C_DIM}логи: $LOG_FILE${C_OFF}"
-say ""
+# BEGIN TUNING
+tune_add() {
+    local key=$1 requested=$2 current
+    current="$(sysctl -n "$key" 2>/dev/null)" || { warn "Недоступен $key, оставляю без изменений"; return 0; }
+    if [[ "$current" =~ ^[0-9]+$ && "$requested" =~ ^[0-9]+$ ]] && [ "$current" -ge "$requested" ]; then return 0; fi
+    if [ "$current" != "$requested" ]; then
+        TUNE_CHANGES+=("$key=$requested")
+        TUNE_BEFORE+=("$key=$current")
+        note "$key   $current → $requested"
+    fi
+}
+plan_tuning() {
+    local groups group cur limit mem bbr current dev
+    TUNE_CHANGES=()
+    TUNE_BEFORE=()
+    case "$TUNING" in
+        system) note "Ядро, очереди, swap и журналы ОС сохраняются."; return 0 ;;
+        auto) groups=buffers,bbr,mtu,conntrack ;;
+        manual:*) groups="${TUNING#manual:}" ;;
+        *) die "Режим --tuning system или auto. Для ручного выбора используйте --tune." ;;
+    esac
+    [[ "$groups" =~ ^[a-z]+(,[a-z]+)*$ ]] || die "Некорректный список групп тюнинга"
+    IFS=, read -ra items <<< "$groups"
+    for group in "${items[@]}"; do
+        case "$group" in
+            buffers)
+                tune_add net.core.rmem_max 16777216
+                tune_add net.core.wmem_max 16777216
+                ;;
+            bbr)
+                bbr="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
+                if [[ " $bbr " = *" bbr "* ]]; then tune_add net.ipv4.tcp_congestion_control bbr
+                else note "BBR не загружен. Сохраняю текущий алгоритм TCP."; fi
+                ;;
+            fq)
+                dev="$(ip route show default 2>/dev/null | awk 'NR==1 {print $5}' || true)"
+                current="$(tc qdisc show dev "$dev" 2>/dev/null || true)"
+                note "Очередь ${dev:-интерфейса}   ${current:-не определена}. Меняется только значение для новых интерфейсов."
+                if [ -e /sys/module/sch_fq ]; then tune_add net.core.default_qdisc fq
+                else note "Модуль sch_fq не обнаружен, текущая очередь сохранена."; fi
+                ;;
+            mtu) tune_add net.ipv4.tcp_mtu_probing 1 ;;
+            conntrack)
+                cur="$(sysctl -n net.netfilter.nf_conntrack_count 2>/dev/null || echo 0)"
+                limit="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 0)"
+                mem="$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+                if [ "$limit" -gt 0 ] && [ "${mem:-0}" -ge 1048576 ] && { [ "$TUNING" != auto ] || ((cur * 100 >= limit * 70)); }; then
+                    tune_add net.netfilter.nf_conntrack_max 262144
+                else note "Conntrack $cur/$limit. Сохраняю текущий лимит."; fi
+                ;;
+            *) die "Неизвестная группа тюнинга $group" ;;
+        esac
+    done
+}
+apply_tuning() {
+    local entry file=/etc/sysctl.d/99-remnanode-managed.conf
+    [ "${#TUNE_CHANGES[@]}" -ne 0 ] || return 0
+    if [ -e "$file" ]; then
+        cmp -s "$file" "$STATE_DIR/tuning.conf" || die "Файл $file изменён вручную. Сравните с сохранённой копией."
+        cp -a "$file" "$OPS_DIR/previous.conf"
+    fi
+    printf '%s\n' "${TUNE_BEFORE[@]}" > "$OPS_DIR/sysctl.before"
+    { if [ -s "$file" ]; then cat "$file"; fi
+      printf '%s\n' "${TUNE_CHANGES[@]}"
+    } | awk -F= '{values[$1]=$0} END {for(k in values) print values[k]}' | sort > "$OPS_DIR/sysctl.next"
+    for entry in "${TUNE_CHANGES[@]}"; do
+        sysctl -q -w "$entry"
+        [ "$(sysctl -n "${entry%%=*}")" = "${entry#*=}" ] || die "Не удалось проверить ${entry%%=*}"
+    done
+    install -m 0644 "$OPS_DIR/sysctl.next" "$file"
+    cp "$OPS_DIR/sysctl.next" "$STATE_DIR/tuning.conf"
+    ok "Изменения ядра проверены. Прежние значения сохранены в $OPS_DIR/sysctl.before"
+}
+# END TUNING
 
-[ "$(id -u)" -eq 0 ] || die "Запускать от root: sudo bash $0"
-log "=== start v$VERSION args: $* ==="
+# BEGIN INSTALL_STATE
+begin_snapshot() {
+    local item
+    umask 077
+    OPS_DIR="$(mktemp -d "$STATE_DIR/.pending.XXXXXXXX")"
+    mkdir -p "$NODE_DIR" "$OPS_DIR/old"
+    for item in answers.env alerts.env net.env net.owned configs tuning.conf; do
+        if [ -e "$STATE_DIR/$item" ]; then cp -a "$STATE_DIR/$item" "$OPS_DIR/old/"; fi
+    done
+    snapshot_node || die "Не удалось создать снимок ноды."
+    printf '%s\n' "$NODE_SNAPSHOT" > "$OPS_DIR/node.path"
+    : > "$OPS_DIR/incomplete"
+    INSTALL_OK=false
+    NODE_CHANGED=false
+    trap 'end_operation "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    umask 022
+}
+end_operation() {
+    local rc=$1 f file=/etc/sysctl.d/99-remnanode-managed.conf
+    trap - EXIT INT TERM HUP
+    set +e
+    if [ -d "$ASSET_DIR" ]; then rm -rf -- "$ASSET_DIR"; fi
+    if [ "$INSTALL_OK" = true ] && [ "$rc" -eq 0 ]; then
+        rm -f "$OPS_DIR/incomplete"
+        mv "$OPS_DIR" "$STATE_DIR/../.remnanode-last-${OPS_DIR##*.}"
+        exit 0
+    fi
+    warn "Сбой. Снимок для проверки сохранён в $OPS_DIR"
+    if [ -s "$OPS_DIR/sysctl.before" ]; then
+        sysctl -p "$OPS_DIR/sysctl.before" >/dev/null || warn "Не все параметры ядра восстановлены"
+        if [ -f "$OPS_DIR/previous.conf" ]; then
+            cp -a "$OPS_DIR/previous.conf" "$file"
+        elif cmp -s "$file" "$OPS_DIR/sysctl.next"; then rm -f "$file"; fi
+    fi
+    if [ -s "$OPS_DIR/old/answers.env" ]; then
+        for f in answers.env alerts.env tuning.conf; do
+            if [ -f "$OPS_DIR/old/$f" ]; then cp -a "$OPS_DIR/old/$f" "$STATE_DIR/"; fi
+        done
+        if [ -d "$OPS_DIR/old/configs" ]; then
+            if [ -d "$STATE_DIR/configs" ]; then mv "$STATE_DIR/configs" "$OPS_DIR/failed-configs"; fi
+            cp -a "$OPS_DIR/old/configs" "$STATE_DIR/"
+        fi
+    fi
+    if [ "$NODE_CHANGED" = true ] && [ -f "$NODE_SNAPSHOT/docker-compose.yml" ]; then
+        rollback_node || warn "Возврат прежней ноды не подтверждён. Снимок $NODE_SNAPSHOT"
+    fi
+    warn "Проверьте состояние сети, DNS и служб. Установленные пакеты автоматически не удаляются."
+    exit "$rc"
+}
+# END INSTALL_STATE
 
-# --- режим «только swap» ----------------------------------------------------
-# Починить swap на уже установленной ноде: показать состояние, при
-# необходимости пересоздать и выйти. Docker, Caddy, конфиги и firewall не
-# трогаются, поэтому запускать на рабочей ноде безопасно.
+# BEGIN ASSETS
+asset_digest() {
+    case "$1" in
+        # start:sha
+        # end:sha
+        *) return 1 ;;
+    esac
+}
+stage_asset() {
+    local path=$1 expected dest
+    expected="$(asset_digest "$path")" || die "В поставке отсутствует файл $path"
+    dest="$ASSET_DIR/$path"
+    mkdir -p "$(dirname "$dest")"
+    if [ -f "$SCRIPT_DIR/$path" ]; then
+        cp -- "$SCRIPT_DIR/$path" "$dest"
+    else
+        fetch "$RAW_BASE/$path" "$dest" || die "Не удалось загрузить $path. Используйте полный архив выпуска."
+    fi
+    printf '%s  %s\n' "$expected" "$dest" | sha256sum --status -c - || die "Контрольная сумма $path не совпадает. Запустите файлы из одного выпуска."
+}
+prepare_assets() {
+    ASSET_DIR="$(mktemp -d)"
+    trap 'rm -rf -- "$ASSET_DIR"' EXIT
+    stage_asset nodego.sh
+    stage_asset docs/FAKEDNS.md
+    if [ "$MANAGER_ONLY" = false ] && [ "$USE_SELFSTEAL" = yes ] && [ ! -f "$SELFSTEAL_DIR/Caddyfile" ]; then
+        stage_asset "templates/$TEMPLATE/index.html"
+    fi
+    bash -n "$ASSET_DIR/nodego.sh"
+}
+install_manager() {
+    local name
+    command -v python3 >/dev/null && command -v jq >/dev/null || die "Для управления требуются python3 и jq"
+    install -d -m 755 /usr/local/share/remnanode /usr/local/bin /usr/local/sbin
+    for name in backup node-update healthcheck configs; do
+        "emit_${name//-/_}" > "$ASSET_DIR/rw-$name.sh"
+        bash -n "$ASSET_DIR/rw-$name.sh"
+    done
+    for name in backup node-update healthcheck configs; do
+        install -m 0755 "$ASSET_DIR/rw-$name.sh" "/usr/local/sbin/rw-$name.sh.next"
+        mv -fT "/usr/local/sbin/rw-$name.sh.next" "/usr/local/sbin/rw-$name.sh"
+    done
+    install -m 0644 "$ASSET_DIR/docs/FAKEDNS.md" /usr/local/share/remnanode/FAKEDNS.md
+    install -m 0755 "$ASSET_DIR/nodego.sh" /usr/local/bin/nodego.next
+    mv -fT /usr/local/bin/nodego.next /usr/local/bin/nodego
+    ok "Установлены nodego, локальная инструкция и программы обслуживания."
+}
+# END ASSETS
+
+# 0. Диалог ещё не меняет систему и не пишет в журнал.
+explicit() {
+    local key
+    for key in "$@"; do
+        if [ -n "${EXPLICIT[$key]:-}" ]; then return 0; fi
+    done
+    return 1
+}
+stage_tip() {
+    local message=""
+    case "$1" in
+        2.*) message="Поставим утилиты для проверки сертификатов, сети и конфигурации." ;;
+        3.*) message="Проверим часы сервера. От них зависят сертификаты и расписания." ;;
+        4.*) message="В контейнерах работают нода и, по выбору, сайт. Сохраним настройки Docker." ;;
+        5.*) message="Применим только выбранные настройки. Изменения ядра видны всему VPS." ;;
+        6.*) message="Проверим входящий и исходящий адреса. Обычно достаточно одного IP." ;;
+        7.*) message="Проверим доступ SSH, адрес панели и публичные порты выбранных протоколов." ;;
+        8.*) message="Запустим контейнер и проверим, что именно он слушает порт API." ;;
+        9.*) message="Сайт и TLS-сертификат нужны только для выбранного режима." ;;
+        10.*) message="Это DNS сервера. Настройки приложений и подписки останутся прежними." ;;
+        11.*) message="Ручное обновление доступно всегда. Расписание включается отдельно." ;;
+        12.*) message="Настроим диагностику и резервные копии для восстановления ноды." ;;
+        13.*) message="Соберём JSON для панели и проверим его в Xray. Приватный ключ останется в файле." ;;
+        14.*) message="Проверим службы. Клиентские порты могут ждать назначения профиля в панели." ;;
+    esac
+    if [ -n "$message" ]; then note "$message"; fi
+}
+begin_operation() {
+    mkdir -p /run/lock
+    exec 9>/run/lock/remnanode-ops.lock
+    flock -n 9 || die "Уже выполняется другая операция с нодой."
+    export RW_LOCK_HELD=1
+    LOG_ACTIVE=true
+    log "Начало операции $VERSION"
+}
+
+say "Remnanode Installer  $VERSION"
+if [ "$DRY_RUN" = false ]; then
+    [ "$(id -u)" -eq 0 ] || die "Нужны права root. Для просмотра используйте --dry-run."
+    command -v apt-get >/dev/null || die "Поддерживаются Debian и Ubuntu."
+fi
 if [ "$SWAP_ONLY" = true ]; then
+    [ "$DRY_RUN" = false ] || { note "Будет проверен только swap, режим $SWAP_SIZE"; exit 0; }
+    confirm_install
+    begin_operation
     hdr "swap"
     swap_section
     exit 0
 fi
-
-if ! command -v apt-get >/dev/null 2>&1; then
-    die "Поддерживаются только Debian/Ubuntu (apt-get не найден)."
+if [ "$MANAGER_ONLY" = true ]; then
+    [ -s "$ANSWERS_FILE" ] || die "Не найдены настройки установленной ноды."
+    note "Будут обновлены nodego, локальная справка и программы обслуживания. Службы и профиль останутся без изменений."
+    [ "$DRY_RUN" = false ] || exit 0
+    confirm_install
+    begin_operation
+    prepare_assets
+    install_manager
+    exit 0
 fi
-
-ARCH="$(uname -m)"
-case "$ARCH" in
-    x86_64|aarch64|arm64) : ;;
-    *) warn "Архитектура $ARCH не проверялась — продолжаем." ;;
-esac
-
 FREE_KB="$(df -Pk / | awk 'NR==2{print $4}')"
-[ "${FREE_KB:-0}" -ge 2097152 ] || warn "Свободно меньше 2 ГБ — может не хватить."
-
-mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
-touch "$LOG_FILE" 2>/dev/null || true
-
-# ============================================================================
-# 1. Конфигурация (интерактивно или из ответов прошлого запуска)
-# ============================================================================
-hdr "1. Параметры установки"
-
-# --- Порт ноды -------------------------------------------------------------
-# Спрашиваем первым: именно этот порт открывается в firewall — и только панели.
-while ! is_port "$NODE_PORT"; do
-    if [ "$ASSUME_YES" = true ]; then
-        die "Некорректный --node-port: '$NODE_PORT' (ожидается 1-65535)"
-    fi
-    ask NODE_PORT "Порт ноды (внутренний API, панель → нода)" "2222"
-done
-ok "Порт ноды: $NODE_PORT"
-
-# --- IP панели -------------------------------------------------------------
-if [ -z "$PANEL_IP" ] || ! is_ipv4 "$PANEL_IP"; then
-    _panel_def=""
-    is_ipv4 "${PANEL_IP:-}" && _panel_def="$PANEL_IP"
-    say ""
-    note "IP панели — адрес сервера, где работает Remnawave (это не порт)."
-    note "Порт ноды $NODE_PORT откроется в firewall только для этого адреса."
-    while true; do
-        ask PANEL_IP "IPv4 панели Remnawave (пример: 203.0.113.10)" "$_panel_def"
-        is_ipv4 "$PANEL_IP" && break
-        case "$PANEL_IP" in
-            ''|*[!0-9]*) warn "Это не IPv4: '$PANEL_IP'. Нужен адрес вида 203.0.113.10." ;;
-            *)           warn "'$PANEL_IP' — похоже на порт. Нужен IP панели (пример: 203.0.113.10)." ;;
-        esac
-        [ "$ASSUME_YES" = true ] && die "Укажите корректный --panel-ip"
-        _panel_def=""
-    done
-    unset _panel_def
+[ "${FREE_KB:-0}" -ge 2097152 ] || warn "Свободно меньше 2 ГБ, загрузка образов может не поместиться."
+hdr "1. Режим и параметры подключения"
+if explicit --hysteria --no-hysteria && ! explicit --profile; then
+    if [ "$HYSTERIA" = yes ]; then PROFILE=mixed; else PROFILE=xhttp; fi
 fi
-ok "Панель: $PANEL_IP (порт $NODE_PORT будет открыт только ей)"
-
-# --- Порт панели (необязательно) --------------------------------------------
-# Нода — пассивная сторона: панель сама стучится к ней на NODE_PORT, обратного
-# соединения нет. Поэтому порт панели не спрашиваем: он нужен только для
-# необязательной проверки веб-порта панели (--panel-port PORT).
-if [ -n "${PANEL_PORT:-}" ] && ! is_port "$PANEL_PORT"; then
-    die "Некорректный --panel-port: '$PANEL_PORT' (ожидается 1-65535 или пусто)"
-fi
-
-# --- Секретный ключ --------------------------------------------------------
-if [ -z "$SECRET_KEY" ]; then
-    [ "$ASSUME_YES" = true ] && die "Не указан --secret-key (обязателен в режиме --yes)"
-    say ""
-    note "SECRET_KEY выдаётся панелью при создании ноды (Nodes → Management → +)."
-    note "Скопируйте его из формы создания ноды и вставьте сюда."
-    while [ -z "$SECRET_KEY" ]; do
-        read -rs -p "Ключ ноды (ввод скрыт) " SECRET_KEY || die "Ввод завершён"
-        echo
-        if [ -z "$SECRET_KEY" ]; then
-            if [ ! -t 0 ]; then die "Ввод недоступен — передайте --secret-key KEY"; fi
-            warn "Ключ обязателен."
-        elif ! secret_key_valid "$SECRET_KEY"; then
-            warn "В ключе недопустимые символы (' \" \\ \$ # пробел или перевод строки) — они ломают answers.env и .env ноды. Скопируйте ключ ещё раз."
-            SECRET_KEY=""
-        fi
-    done
-fi
-if ! secret_key_valid "$SECRET_KEY"; then
-    die "Некорректный SECRET_KEY: недопустимы ' \" \\ \$ # пробел и перевод строки — они ломают answers.env и .env ноды"
-fi
-[ "${#SECRET_KEY}" -ge 16 ] || warn "SECRET_KEY короче 16 символов — проверьте, что скопировали целиком."
-ok "Ключ ноды принят."
-
-# --- Порт подключения ------------------------------------------------------
-# Один порт на все транспорты: и xHTTP, и gRPC, и TCP слушают его в панели.
-# Сколько inbound'ов на нём — установщику не важно, важны firewall и конфиги.
-say ""
-note "Один порт для подключения клиентов: xHTTP, gRPC и TCP работают на нём."
-note "Firewall откроет его всем; сами inbound'ы настраиваются в панели."
-while ! is_port "$CONNECT_PORT"; do
-    if [ "$ASSUME_YES" = true ]; then
-        die "Некорректный --connect-port: '$CONNECT_PORT' (ожидается 1-65535)"
-    fi
-    ask CONNECT_PORT "Порт для подключения (xHTTP/gRPC/TCP)" "443"
-done
-if [ "$CONNECT_PORT" = "$NODE_PORT" ]; then
-    die "Порт подключения совпал с портом ноды ($NODE_PORT) — выберите другой"
-fi
-ok "Порт подключения: $CONNECT_PORT/tcp (xHTTP, gRPC, TCP)"
-
-# --- Selfsteal -------------------------------------------------------------
-say ""
-ask_yesno USE_SELFSTEAL "Развернуть Caddy selfsteal (сайт-заглушка для Reality/TLS)?" "yes"
-
-if [ "$USE_SELFSTEAL" = "yes" ]; then
-    if [ -z "$DOMAIN" ] || ! is_domain "$DOMAIN"; then
-        while true; do
-            ask DOMAIN "Домен для selfsteal (A-запись должна указывать на этот сервер)" "${DOMAIN:-}"
-            is_domain "$DOMAIN" && break
-            warn "Некорректный домен: '$DOMAIN'"
-            [ "$ASSUME_YES" = true ] && die "Укажите корректный --domain"
+if [ -z "$PROFILE" ]; then
+    PROFILE=xhttp
+    if [ "$HYSTERIA" = yes ]; then PROFILE=mixed; fi
+    if [ "$ASSUME_YES" = false ]; then
+        say "  1  XHTTP REALITY   • один вход TCP, подходит для обычной ноды"
+        say "  2  XHTTP + HY2     • два входа TCP и UDP, требуется сертификат"
+        say "  3  Hysteria2       • только UDP для клиентов, нужен сертификат"
+        say "  4  gRPC REALITY    • совместимость с прежними клиентами"
+        say "  5  RAW REALITY     • обычный TCP вместо XHTTP"
+        mode_choice=""
+        while :; do
+            ask mode_choice "Номер режима" "$([ "$PROFILE" = mixed ] && echo 2 || echo 1)"
+            case "$mode_choice" in
+                1) PROFILE=xhttp ;; 2) PROFILE=mixed ;; 3) PROFILE=hy2 ;;
+                4) PROFILE=grpc ;; 5) PROFILE=tcp ;;
+                *) warn "Выберите номер от 1 до 5"; continue ;;
+            esac
+            break
         done
     fi
-    ok "Домен: $DOMAIN"
-
-    while ! is_port "$SELFSTEAL_PORT"; do
-        if [ "$ASSUME_YES" = true ]; then
-            die "Некорректный --selfsteal-port: '$SELFSTEAL_PORT' (ожидается 1-65535)"
-        fi
-        ask SELFSTEAL_PORT "Внутренний HTTPS-порт Caddy (127.0.0.1)" "9443"
+fi
+case "$PROFILE" in
+    xhttp|grpc|tcp) want_hy=no ;;
+    mixed|hy2) want_hy=yes ;;
+    *) die "Режимы --profile: xhttp, mixed, hy2, grpc, tcp" ;;
+esac
+if explicit --hysteria --no-hysteria && [ "$want_hy" != "$HYSTERIA" ]; then die "Флаги профиля и Hysteria2 противоречат друг другу."; fi
+HYSTERIA=$want_hy
+if [ "$ASSUME_YES" = false ] && [ "$ADVANCED" = false ]; then
+    note "Обычно подходят API $NODE_PORT, порт клиентов $CONNECT_PORT и один IP. В дополнительных настройках есть сеть, DNS и обновления."
+    more=""
+    ask_yesno more "Открыть дополнительные настройки?" n
+    if [ "$more" = yes ]; then ADVANCED=true; fi
+fi
+extra() { [ "$ASSUME_YES" = false ] && [ "$ADVANCED" = true ] && ! explicit "$@"; }
+if extra --node-port --port; then ask NODE_PORT "Порт API из формы создания ноды" "$NODE_PORT"; fi
+if extra --connect-port --xhttp-port --tcp-port --grpc-port; then ask CONNECT_PORT "Порт подключения клиентов" "$CONNECT_PORT"; fi
+is_port "$NODE_PORT" && is_port "$CONNECT_PORT" && [ "$NODE_PORT" -ne "$CONNECT_PORT" ] || die "Укажите два разных порта от 1 до 65535."
+if [ -n "$PANEL_PORT" ]; then is_port "$PANEL_PORT" || die "Некорректный --panel-port"; fi
+note "В Remnawave откройте Nodes → Management → +. Сверьте Node Port ($NODE_PORT). Адрес панели нужен для ограничения доступа к API."
+while ! is_host_ipv4 "${PANEL_IP%/32}"; do
+    [ "$ASSUME_YES" = false ] || die "Укажите IPv4 панели через --panel-ip"
+    ask PANEL_IP "IPv4 панели, например 192.0.2.10" ""
+done
+if [ "$DRY_RUN" = false ] || [ -n "$SECRET_KEY" ]; then
+    if [ -z "$SECRET_KEY" ]; then
+        [ "$ASSUME_YES" = false ] || die "Для --yes нужен --secret-key-file"
+        note "Скопируйте SECRET_KEY из формы этой ноды. При вставке символы не видны."
+        read -rs -p "SECRET_KEY " SECRET_KEY || die "Ввод завершён"
+        SECRET_KEY="${SECRET_KEY%$'\r'}"
+        echo
+    fi
+    secret_key_valid "$SECRET_KEY" || die "Проверьте ключ из панели. Не добавляйте кавычки и пробелы."
+    ok "Ключ ноды принят"
+fi
+if [ -n "$CERT_DIR" ]; then
+    [ "$HYSTERIA" = yes ] || die "--cert-dir применяется к Hysteria2"
+    [[ "$CERT_DIR" =~ ^/[a-zA-Z0-9._/-]+$ ]] || die "Для --cert-dir нужен абсолютный путь без пробелов"
+    if [ "$PROFILE" = hy2 ] && ! explicit --selfsteal; then USE_SELFSTEAL=no; fi
+fi
+if [ "$PROFILE" = hy2 ]; then
+    note "Hysteria2 использует TLS. Caddy может получить сертификат и обслуживать сайт на TCP, пока VPN занимает UDP."
+    if [ "$ASSUME_YES" = false ] && [ -z "$CERT_DIR" ] && ! explicit --selfsteal --no-selfsteal; then
+        ask_yesno USE_SELFSTEAL "Использовать Caddy для сертификата и сайта?" "$USE_SELFSTEAL"
+    fi
+    if [ "$USE_SELFSTEAL" = yes ]; then SELFSTEAL_PORT=$CONNECT_PORT; fi
+elif extra --selfsteal --no-selfsteal; then
+    note "При Selfsteal локальный Caddy отдаёт сайт на вашем домене для обычных браузеров."
+    ask_yesno USE_SELFSTEAL "Настроить сайт Caddy?" "$USE_SELFSTEAL"
+fi
+if [ "$HYSTERIA" = yes ]; then
+    if [ "$USE_SELFSTEAL" = no ] && [ -z "$CERT_DIR" ] && [ "$ASSUME_YES" = false ]; then
+        ask CERT_DIR "Каталог fullchain.crt и private.key (продление на вашей стороне)" ""
+    fi
+    if [ -n "$CERT_DIR" ]; then
+        [[ "$CERT_DIR" =~ ^/[a-zA-Z0-9._/-]+$ ]] && [ -s "$CERT_DIR/fullchain.crt" ] && [ -s "$CERT_DIR/private.key" ] || die "Укажите --cert-dir с файлами fullchain.crt и private.key"
+        CERT_SOURCE=external
+    elif [ "$USE_SELFSTEAL" = yes ]; then CERT_SOURCE=caddy
+    else die "Требуется Caddy или --cert-dir для Hysteria2"; fi
+else CERT_SOURCE=none; CERT_DIR=""; fi
+if [ "$USE_SELFSTEAL" = yes ] || [ "$HYSTERIA" = yes ]; then
+    note "Домен должен совпадать с сертификатом. Для автоматического выпуска направьте DNS-записи домена на этот VPS."
+    while ! is_domain "$DOMAIN"; do
+        [ "$ASSUME_YES" = false ] || die "Укажите корректный --domain"
+        ask DOMAIN "Ваш домен, например node.example.com" ""
     done
-    ok "Порт Caddy: 127.0.0.1:$SELFSTEAL_PORT"
-
-    say ""
-    say "  ${C_BLD}Доступные сайты-заглушки (введите номер):${C_OFF}"
-    # Список берём из templates/manifest.tsv — тогда новый шаблон не требует
-    # правок установщика (локальная копия или raw из репозитория).
+fi
+PRESET_MANIFEST=$(cat <<'PRESETS'
+# key|краткое описание (показывается в меню установки и в nodego)
+# Правки здесь сразу видны в установщике — код менять не нужно.
+# Каждый шаблон — самостоятельный интерактивный сайт в одном index.html:
+# без CDN, внешних шрифтов и трекеров, работает и по HTTPS, и локально.
+shop|магазин керамики — каталог, фильтры, корзина, оформление заказа
+studio|дизайн-студия — кейсы, услуги, форма заявки
+saas|SaaS-лендинг — калькулятор тарифов, FAQ, демо
+docs|документация API — поиск, примеры в табах, тёмная тема
+blog|журнал об архитектуре — статьи, теги, архив, чтение
+dashboard|аналитика — вход и дашборд: графики, таблица, экспорт CSV
+restaurant|ресторан — меню, вино, бронь столика с календарём
+travel|гид по северу — фильтры направлений, маршруты, калькулятор
+forum|форум сообщества — голоса, треды, ответы, новые темы
+hosting|VPS-провайдер — конфигуратор цены, карта регионов, деплой
+PRESETS
+)
+if [ "$USE_SELFSTEAL" = yes ]; then
+    is_port "$SELFSTEAL_PORT" || die "Некорректный порт Caddy"
+    if [ "$PROFILE" != hy2 ] && [ "$SELFSTEAL_PORT" -eq "$CONNECT_PORT" ]; then die "Порт локального сайта совпадает с клиентским."; fi
+    if [ "$NODE_PORT" -eq "$SELFSTEAL_PORT" ] || [ "$NODE_PORT" -eq 80 ] || [ "$CONNECT_PORT" -eq 80 ]; then die "Порты API, Caddy и клиентов конфликтуют."; fi
+    if extra --template && [ ! -e "$SELFSTEAL_DIR/Caddyfile" ]; then
+    note "Это оформление сайта. Оно не влияет на настройки клиента."
     TEMPLATE_KEYS=()
     TEMPLATE_DESCS=()
-    _mf="$(mktemp)"
-    if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/templates/manifest.tsv" ]; then
-        cp "$SCRIPT_DIR/templates/manifest.tsv" "$_mf"
-    elif ! fetch "$TEMPLATES_BASE/manifest.tsv" "$_mf" 2>/dev/null; then
-        warn "не удалось получить список шаблонов — доступен только shop"
-        printf 'shop|магазин керамики — каталог, фильтры, корзина\n' > "$_mf"
-    fi
+    # Список встроен в выпуск для работы без доступа в интернет.
     while IFS='|' read -r _tk _td; do
         _tk="${_tk%$'\r'}"
         [ -z "$_tk" ] && continue
         case "$_tk" in \#*) continue ;; esac
         TEMPLATE_KEYS+=("$_tk")
         TEMPLATE_DESCS+=("${_td:-$_tk}")
-    done < "$_mf"
-    rm -f "$_mf"
-    unset _tk _td _mf 2>/dev/null || true
+    done <<< "$PRESET_MANIFEST"
+    unset _tk _td
     if [ "${#TEMPLATE_KEYS[@]}" -eq 0 ]; then
         TEMPLATE_KEYS=(shop)
         TEMPLATE_DESCS=("магазин керамики — каталог, фильтры, корзина")
@@ -1327,7 +1540,7 @@ if [ "$USE_SELFSTEAL" = "yes" ]; then
 
     if [ "$ASSUME_YES" = false ]; then
         while true; do
-            read -r -p "$(echo -e "  ${C_BLD}Выбор [1-${#TEMPLATE_KEYS[@]}]${C_OFF} [${TEMPLATE}]: ")" tsel || true
+            read -r -p "$(echo -e "  ${C_BLD}Выбор [1-${#TEMPLATE_KEYS[@]}]${C_OFF} [${TEMPLATE}]: ")" tsel || die "Ввод завершён"
             [ -z "$tsel" ] && break
             if [[ "$tsel" =~ ^[0-9]+$ ]]; then
                 # 10#: иначе ввод «010» bash читает как восьмеричное 8.
@@ -1344,49 +1557,17 @@ if [ "$USE_SELFSTEAL" = "yes" ]; then
     valid=false
     for k in "${TEMPLATE_KEYS[@]}"; do [ "$k" = "$TEMPLATE" ] && valid=true; done
     [ "$valid" = true ] || die "Неизвестный шаблон '$TEMPLATE'. Допустимо: ${TEMPLATE_KEYS[*]}"
-    ok "Сайт-заглушка: $TEMPLATE"
-fi
-
-# --- Hysteria2 -------------------------------------------------------------
-# Hysteria2 — это UDP-транспорт внутри Xray ноды: отдельный бинарь не нужен,
-# ядро ноды (remnawave/node + свежий Xray) умеет hysteria-инбаунд само.
-# Нужны только сертификат домена и открытый UDP на порту подключения.
-say ""
-note "Hysteria2 — тот же порт подключения, но по UDP (QUIC): выручает там, где"
-note "оператор режет TCP-TLS. Сертификат берётся от selfsteal, ставить нечего."
-if [ "$USE_SELFSTEAL" != "yes" ]; then
-    note "Hysteria2 требует домен и сертификат (selfsteal) — пропускаю."
-    HYSTERIA="no"
-else
-    ask_yesno HYSTERIA "Установить Hysteria2 (UDP/$CONNECT_PORT)?" "yes"
-    if [ "$HYSTERIA" = "yes" ]; then
-        ok "Hysteria2: UDP/$CONNECT_PORT, сертификат $DOMAIN"
-        if [ "$CONNECT_PORT" = "443" ]; then
-            note "Caddy уже без HTTP/3 (h1/h2), так что UDP/443 остаётся Hysteria2."
-        fi
-    else
-        note "Hysteria2: не установлен (включить позже: nodego → Hysteria2)"
     fi
+    if ! [[ "$TEMPLATE" =~ ^[a-z0-9_-]+$ ]] || ! grep -q "^$TEMPLATE|" <<< "$PRESET_MANIFEST"; then
+        die "Неизвестный шаблон сайта. См. templates/manifest.tsv"
+    fi
+    ok "Оформление сайта — $TEMPLATE"
 fi
 
-# --- Схема с IP ------------------------------------------------------------
-say ""
-say "  ${C_BLD}Схема сети:${C_OFF}"
-say "    1) Один IP — клиенты входят и выходят через один адрес (обычный вариант)"
-say "    2) Два IP — клиенты входят на основной IP, в интернет выходят через дополнительный"
-
-if [ "$ASSUME_YES" = false ]; then
-    while true; do
-        read -r -p "$(echo -e "  ${C_BLD}Выбор [1/2]${C_OFF} [$([ "$DUAL_IP" = yes ] && echo 2 || echo 1)]: ")" net_choice || true
-        net_choice="${net_choice:-$([ "$DUAL_IP" = yes ] && echo 2 || echo 1)}"
-        case "$net_choice" in
-            1) DUAL_IP="no";  break ;;
-            2) DUAL_IP="yes"; break ;;
-            *) warn "Введите 1 или 2" ;;
-        esac
-    done
+if extra --dual-ip --two-ip --one-ip --ip2; then
+    note "Для второго IP нужны отдельный адрес от провайдера и проверка правил маршрутизации."
+    ask_yesno DUAL_IP "Использовать два IP?" "$DUAL_IP"
 fi
-
 if [ "$DUAL_IP" = "yes" ]; then
     DETECTED_IP1="$(detect_primary_ip)"
 
@@ -1397,7 +1578,7 @@ if [ "$DUAL_IP" = "yes" ]; then
         IP1="$DETECTED_IP1"
     fi
 
-    if [ "$ASSUME_YES" = false ]; then
+    if extra --ip1; then
         while true; do
             ask IP1 "IP для входа (на него подключаются клиенты)" "${IP1:-$DETECTED_IP1}"
             is_ipv4 "$IP1" && break
@@ -1419,16 +1600,7 @@ if [ "$DUAL_IP" = "yes" ]; then
         warn "IP $IP1 НЕ найден на интерфейсах этого сервера"
         note "вход на него не заработает, пока адрес не назначен:"
         note "  ip addr add $IP1/32 dev <интерфейс>   # или настройка у провайдера/в облаке"
-        if [ "$ASSUME_YES" = true ]; then
-            die "Адрес $IP1 не настроен на сервере. Назначьте его и повторите запуск."
-        fi
-        while true; do
-            read -r -p "$(echo -e "  ${C_BLD}Продолжить всё равно? [y/N]${C_OFF}: ")" _cont || true
-            case "$(norm_yn "${_cont:-}")" in
-                yes) break ;;
-                no)  die "Остановлено: назначьте $IP1 и запустите снова." ;;
-            esac
-        done
+        die "Назначьте входящий адрес интерфейсу и повторите запуск."
     fi
 
     if [ -z "$IP2" ] || ! is_host_ipv4 "$IP2"; then
@@ -1446,30 +1618,23 @@ else
     ok "Один IP: вход и выход через один адрес"
 fi
 
-# --- DNS-фильтрация --------------------------------------------------------
-say ""
-ask_yesno USE_DNS "Включить DNS-фильтрацию AdGuard (блокировка рекламы и трекеров, DNS-over-TLS)?" "yes"
-if [ "$USE_DNS" = "yes" ]; then
-    ok "DNS: AdGuard DoT"
-else
-    note "DNS: остаётся системный"
+if extra --dns --no-dns; then
+    note "AdGuard меняет DNS всей ОС. FakeDNS в клиенте настраивается отдельно."
+    ask_yesno USE_DNS "Использовать AdGuard DoT на VPS?" "$USE_DNS"
 fi
-
-# --- Автообновление --------------------------------------------------------
-say ""
-ask_yesno AUTO_UPDATE "Включить автообновление Remnawave Node (ежедневная проверка с откатом при сбое)?" "yes"
-if [ "$AUTO_UPDATE" = "yes" ]; then
-    ok "Автообновление: включено"
-else
-    note "Автообновление: выключено"
+if extra --autoupdate --no-autoupdate; then
+    note "Обновление может ненадолго прервать подключения. Ручное обновление доступно всегда."
+    ask_yesno AUTO_UPDATE "Проверять обновления ноды ежедневно?" "$AUTO_UPDATE"
 fi
-
-# --- Алерты в Telegram -----------------------------------------------------
-say ""
-say "  ${C_BLD}Алерты:${C_OFF} проверка каждые 5 минут (нода, порт, диск, conntrack, сертификат)."
-say "  Сообщение приходит только при смене состояния — не спамит."
-ask_yesno ALERTS "Включить алерты в Telegram?" "no"
-
+if extra --alerts --no-alerts --tg-token --tg-chat; then
+    ask_yesno ALERTS "Уведомлять в Telegram о сбоях и восстановлении?" "$ALERTS"
+fi
+if extra --tuning --skip-tuning --tune; then
+    note "Профиль для выделенного VPS затрагивает ядро всей системы. На общем сервере сохраните текущие настройки."
+    tune_auto=""
+    ask_yesno tune_auto "Подобрать настройки сети для выделенного VPS?" n
+    if [ "$tune_auto" = yes ]; then TUNING=auto; fi
+fi
 if [ "$ALERTS" = "yes" ]; then
     say ""
     note "1) Создайте бота у @BotFather → получите токен вида 123456789:AA..."
@@ -1491,49 +1656,25 @@ else
     note "Алерты выключены"
 fi
 
-# --- Сводка и подтверждение ------------------------------------------------
-say ""
-say "  ${C_BLD}Итого:${C_OFF}"
-say "    панель ............ ${PANEL_IP}"
-say "    порт ноды ......... $NODE_PORT (только с $PANEL_IP)"
-say "    порт подключения .. $CONNECT_PORT/tcp — xHTTP, gRPC, TCP"
-if [ "$HYSTERIA" = "yes" ]; then
-    say "    Hysteria2 ......... UDP/$CONNECT_PORT (сертификат $DOMAIN)"
-else
-    say "    Hysteria2 ......... выключен"
+hdr "План изменений"
+say "  Профиль  $PROFILE · порт клиентов $CONNECT_PORT · API $NODE_PORT для $PANEL_IP"
+say "  Caddy  $USE_SELFSTEAL · сертификат HY2  $CERT_SOURCE · Hysteria2  $HYSTERIA"
+if [ "$USE_SELFSTEAL" = yes ]; then say "  Сайт  $DOMAIN · TCP 80 и HTTPS $SELFSTEAL_PORT · оформление $TEMPLATE"; fi
+say "  Два IP  $DUAL_IP · AdGuard  $USE_DNS · Telegram  $ALERTS · расписание обновлений  $AUTO_UPDATE"
+say "  Тюнинг  $TUNING · обновление пакетов ОС  $UPGRADE_SYSTEM"
+if [ "$SKIP_FIREWALL" = true ]; then warn "UFW пропущен. Ограничьте порт API адресом панели самостоятельно."; else note "Проверим SSH и настроим UFW для выбранных портов."; fi
+if [ "$SCHEMA" != 2 ] && [ -d "$STATE_DIR/configs" ] && [ -z "$PROFILE_FROM" ]; then
+    die "Для перехода с прежней версии нужен экспорт активного Config Profile через --profile-from. Обновить только меню можно с --manager-only."
 fi
-if [ "$USE_SELFSTEAL" = "yes" ]; then
-    say "    selfsteal ......... ${DOMAIN}:80/443 → Caddy 127.0.0.1:${SELFSTEAL_PORT} (${TEMPLATE})"
-else
-    say "    selfsteal ......... выключен"
+if [ -n "$PROFILE_FROM" ]; then
+    [ -s "$PROFILE_FROM" ] || die "Файл --profile-from не найден или пуст."
+    note "Источник ключей и тегов — предоставленный экспорт панели. Профиль в панели не изменится."
 fi
-if [ "$HYSTERIA" = "yes" ]; then
-    say "    готовые конфиги ... xHTTP, gRPC, TCP, Hysteria2"
-else
-    say "    готовые конфиги ... xHTTP, gRPC, TCP"
-fi
-if [ "$DUAL_IP" = "yes" ]; then
-    say "    сеть .............. вход $IP1 → выход $IP2"
-else
-    say "    сеть .............. один IP"
-fi
-say "    DNS-фильтр ........ ${USE_DNS}"
-say "    автообновление .... ${AUTO_UPDATE}"
-say "    healthcheck ....... каждые 5 минут"
-say "    алерты Telegram ... ${ALERTS}"
-say "    бэкап конфигов .... ежедневно, хранится 14 копий"
-say ""
-
-confirm_install
-
-# На общем сервере сначала проверяем конфликт, только потом меняем конфиги.
-command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
-check_port_owner "$NODE_PORT" remnanode || die "API-порт $NODE_PORT занят другой службой или владелец неизвестен; нода не изменена."
+for k in NODE_PORT CONNECT_PORT PROFILE DOMAIN USE_DNS DUAL_IP AUTO_UPDATE ALERTS; do
+    if [[ -v "OLD[$k]" && "${OLD[$k]}" != "${!k}" ]]; then note "$k   ${OLD[$k]} → ${!k}"; fi
+done
+if [ -e "$NODE_DIR/.env" ]; then warn "При смене параметров контейнера возможен краткий перерыв. Предыдущие настройки будут сохранены."; fi
 if [ "$USE_SELFSTEAL" = yes ]; then
-    command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
-    for _port in 80 "$SELFSTEAL_PORT"; do
-        check_port_owner "$_port" selfsteal || die "Порт $_port занят чужой службой или владелец неизвестен. Существующий Caddy не трогаю; объедините конфиги вручную."
-    done
     if [ ! -e "$SELFSTEAL_DIR/Caddyfile" ] && {
         [ -e "$SELFSTEAL_DIR/.env" ] || [ -e "$SELFSTEAL_DIR/docker-compose.yml" ] || [ -e "$SELFSTEAL_DIR/html/index.html" ]
     }; then
@@ -1550,32 +1691,26 @@ if [ "$USE_SELFSTEAL" = yes ]; then
     fi
 fi
 
-# сохраняем ответы для повторного запуска
-umask 077
-cat > "$ANSWERS_FILE" <<EOF
-# Сгенерировано remnawave node installer v$VERSION $(date '+%F %T')
-PANEL_IP=$(env_quote "$PANEL_IP")
-PANEL_PORT=$(env_quote "$PANEL_PORT")
-NODE_PORT=$(env_quote "$NODE_PORT")
-SECRET_KEY=$(env_quote "$SECRET_KEY")
-CONNECT_PORT=$(env_quote "$CONNECT_PORT")
-HYSTERIA=$(env_quote "$HYSTERIA")
-USE_SELFSTEAL=$(env_quote "$USE_SELFSTEAL")
-DOMAIN=$(env_quote "$DOMAIN")
-SELFSTEAL_PORT=$(env_quote "$SELFSTEAL_PORT")
-TEMPLATE=$(env_quote "$TEMPLATE")
-DUAL_IP=$(env_quote "$DUAL_IP")
-IP1=$(env_quote "$IP1")
-IP2=$(env_quote "$IP2")
-USE_DNS=$(env_quote "$USE_DNS")
-AUTO_UPDATE=$(env_quote "$AUTO_UPDATE")
-SWAP_SIZE=$(env_quote "$SWAP_SIZE")
-ALERTS=$(env_quote "$ALERTS")
-TG_TOKEN=$(env_quote "$TG_TOKEN")
-TG_CHAT=$(env_quote "$TG_CHAT")
-EOF
-chmod 600 "$ANSWERS_FILE"
-umask 022   # дальше создаём каталоги/файлы с обычными правами
+plan_tuning
+if [ "$SWAP_EXPLICIT" = true ]; then note "Запрошено изменение swap ($SWAP_SIZE)."; fi
+if [ "$DRY_RUN" = true ]; then
+    note "Предпросмотр завершён. Применение, внешняя сеть, проверка ACME и запуск контейнеров пропущены."
+    exit 0
+fi
+confirm_install
+begin_operation
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+# На общем сервере сначала проверяем конфликт, только потом меняем конфиги.
+command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
+check_port_owner "$NODE_PORT" remnanode || die "API-порт $NODE_PORT занят другой службой или владелец неизвестен; нода не изменена."
+if [ "$USE_SELFSTEAL" = yes ]; then
+    command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
+    for _port in 80 "$SELFSTEAL_PORT"; do
+        check_port_owner "$_port" selfsteal || die "Порт $_port занят чужой службой или владелец неизвестен. Существующий Caddy не трогаю; объедините конфиги вручную."
+    done
+fi
 
 # ============================================================================
 # Проверка сети и DNS
@@ -1599,46 +1734,44 @@ if [ "$UPGRADE_SYSTEM" = true ]; then
         -o Dpkg::Options::=--force-confold || die "apt upgrade завершился с ошибкой"
 fi
 apt-get install -y -qq \
-    curl wget ca-certificates openssl jq ufw logrotate dnsutils cron \
-    gnupg lsb-release tzdata iptables iproute2 || warn "Часть пакетов не установилась"
+    curl ca-certificates openssl jq python3 logrotate dnsutils \
+    iptables iproute2 util-linux || die "Не удалось установить базовые пакеты"
+if [ "$SKIP_FIREWALL" = false ] && ! command -v ufw >/dev/null; then
+    apt-get install -y -qq ufw || die "Не удалось установить UFW"
+fi
 ok "Базовые пакеты готовы"
 
 # ============================================================================
 # 3. Время и NTP
 # ============================================================================
 hdr "3. Время и синхронизация"
-timedatectl set-timezone "${TZ_NAME:-Europe/Moscow}" 2>/dev/null || true
-if command -v systemd-timesyncd >/dev/null 2>&1 || [ -d /lib/systemd/systemd-timesyncd ]; then
-    systemctl enable --now systemd-timesyncd >/dev/null 2>&1 || true
-fi
-timedatectl set-ntp true 2>/dev/null || true
-timedatectl 2>/dev/null | sed -n '1,5p' | sed 's/^/  /' || true
+timedatectl show -p Timezone -p NTPSynchronized 2>/dev/null || note "Проверьте синхронизацию часов у провайдера."
 
-# ============================================================================
-# 4. Docker
-# ============================================================================
 hdr "4. Docker"
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    ok "Docker уже установлен: $(docker --version 2>/dev/null)"
+if command -v docker >/dev/null; then
+    docker info >/dev/null 2>&1 || die "Docker установлен, но недоступен. Проверьте службу Docker и повторите запуск."
+    docker compose version >/dev/null 2>&1 || die "Установите Compose v2 для уже установленного Docker."
 else
-    note "Устанавливаю Docker (get.docker.com)…"
-    curl -fsSL https://get.docker.com | sh || die "Не удалось установить Docker"
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    case "$ID" in ubuntu|debian) ;; *) die "Для $ID установите Docker Engine и Compose самостоятельно." ;; esac
+    install -d -m 0755 /etc/apt/keyrings
+    docker_src=/etc/apt/sources.list.d/remnanode-docker.list
+    docker_key=/etc/apt/keyrings/remnanode-docker.asc
+    if [ -e "$docker_src" ] || [ -e "$docker_key" ]; then
+        warn "Сохранены настройки уже добавленного репозитория Docker"
+    else
+        fetch "https://download.docker.com/linux/$ID/gpg" "$docker_key"
+        chmod 644 "$docker_key"
+        printf 'deb [arch=%s signed-by=%s] https://download.docker.com/linux/%s %s stable\n' \
+            "$(dpkg --print-architecture)" "$docker_key" "$ID" "$VERSION_CODENAME" > "$docker_src"
+    fi
+    apt-get update -qq
+    apt-get install --no-remove -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
     systemctl enable --now docker
-    ok "Docker установлен"
+    docker info >/dev/null || die "Docker не запустился"
 fi
-
-if ! docker compose version >/dev/null 2>&1; then
-    note "Плагин compose отсутствует — ставлю…"
-    apt-get install -y -qq docker-compose-plugin || {
-        mkdir -p /usr/libexec/docker/cli-plugins
-        curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)" \
-            -o /usr/libexec/docker/cli-plugins/docker-compose
-        chmod +x /usr/libexec/docker/cli-plugins/docker-compose
-    }
-    docker compose version >/dev/null 2>&1 || die "docker compose недоступен"
-fi
-ok "docker compose: $(docker compose version --short 2>/dev/null || echo ok)"
-
+ok "Compose $(docker compose version --short)"
 DOCKER_BIN="$(command -v docker || true)"
 [ -n "$DOCKER_BIN" ] || DOCKER_BIN="/usr/bin/docker"
 note "docker: $DOCKER_BIN"
@@ -1648,101 +1781,43 @@ note "docker: $DOCKER_BIN"
 # ============================================================================
 # 5. Тюнинг системы
 # ============================================================================
-if [ "$SKIP_TUNING" = true ]; then
-    hdr "5. Тюнинг системы"
-    warn "Пропущено (--skip-tuning)"
-else
-    hdr "5. Тюнинг системы"
+prepare_assets
+begin_snapshot
+# сохраняем ответы для повторного запуска
+umask 077
+cat > "$OPS_DIR/answers.new" <<EOF
+SCHEMA='2'
+PROFILE=$(env_quote "$PROFILE")
+CERT_SOURCE=$(env_quote "$CERT_SOURCE")
+CERT_DIR=$(env_quote "$CERT_DIR")
+# Сгенерировано remnawave node installer v$VERSION $(date '+%F %T')
+PANEL_IP=$(env_quote "$PANEL_IP")
+PANEL_PORT=$(env_quote "$PANEL_PORT")
+NODE_PORT=$(env_quote "$NODE_PORT")
+SECRET_KEY=$(env_quote "$SECRET_KEY")
+CONNECT_PORT=$(env_quote "$CONNECT_PORT")
+HYSTERIA=$(env_quote "$HYSTERIA")
+USE_SELFSTEAL=$(env_quote "$USE_SELFSTEAL")
+DOMAIN=$(env_quote "$DOMAIN")
+SELFSTEAL_PORT=$(env_quote "$SELFSTEAL_PORT")
+TEMPLATE=$(env_quote "$TEMPLATE")
+DUAL_IP=$(env_quote "$DUAL_IP")
+IP1=$(env_quote "$IP1")
+IP2=$(env_quote "$IP2")
+USE_DNS=$(env_quote "$USE_DNS")
+AUTO_UPDATE=$(env_quote "$AUTO_UPDATE")
+SWAP_SIZE=$(env_quote "$SWAP_SIZE")
+ALERTS=$(env_quote "$ALERTS")
+TG_TOKEN=$(env_quote "$TG_TOKEN")
+TG_CHAT=$(env_quote "$TG_CHAT")
+EOF
+chmod 600 "$OPS_DIR/answers.new"
+mv -fT "$OPS_DIR/answers.new" "$ANSWERS_FILE"
+umask 022   # дальше создаём каталоги/файлы с обычными правами
 
-    # --- swap -------------------------------------------------------------
-    # состояние, размер и применение — в swap_section: та же функция
-    # используется режимом --swap-only.
-    swap_section
-
-    # --- nofile -----------------------------------------------------------
-    cat > /etc/security/limits.d/99-remnawave.conf <<'EOF'
-* soft nofile 1048576
-* hard nofile 1048576
-root soft nofile 1048576
-root hard nofile 1048576
-EOF
-    mkdir -p /etc/systemd/system.conf.d /etc/systemd/system/docker.service.d
-    cat > /etc/systemd/system.conf.d/99-nofile.conf <<'EOF'
-[Manager]
-DefaultLimitNOFILE=1048576
-EOF
-    cat > /etc/systemd/system/docker.service.d/99-nofile.conf <<'EOF'
-[Service]
-LimitNOFILE=infinity
-EOF
-    systemctl daemon-reload
-    # Демон должен поднять свой лимит ДО создания контейнера с ulimits 1048576,
-    # иначе docker обрежет лимит внутри ноды.
-    if [ -z "$(docker ps -q 2>/dev/null || true)" ]; then
-        systemctl restart docker >/dev/null 2>&1 || true
-    fi
-    ok "nofile=1048576 (host + docker.service)"
-
-    # --- sysctl -----------------------------------------------------------
-    cat > /etc/sysctl.d/99-remnawave.conf <<'EOF'
-net.core.somaxconn = 65535
-net.core.netdev_max_backlog = 65535
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
-net.ipv4.tcp_max_syn_backlog = 65535
-net.ipv4.ip_local_port_range = 1024 65535
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_slow_start_after_idle = 0
-net.netfilter.nf_conntrack_max = 262144
-net.netfilter.nf_conntrack_tcp_timeout_established = 600
-vm.overcommit_memory = 1
-fs.nr_open = 2097152
-vm.swappiness = 10
-vm.vfs_cache_pressure = 50
-# помогает при MTU-blackhole (частая беда мобильных сетей)
-net.ipv4.tcp_mtu_probing = 1
-EOF
-    echo "nf_conntrack" > /etc/modules-load.d/conntrack.conf
-    # hashsize: без него при 262k записей таблица деградирует в список коллизий
-    cat > /etc/modprobe.d/99-remnawave-conntrack.conf <<'EOF'
-options nf_conntrack hashsize=65536
-EOF
-    modprobe nf_conntrack 2>/dev/null || true
-    sysctl --system >/dev/null 2>&1 || warn "не все sysctl-ключи применились"
-    ok "sysctl применены (conntrack_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo n/a))"
-
-    # --- BBR+FQ -----------------------------------------------------------
-    modprobe tcp_bbr 2>/dev/null || true
-    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-        cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-EOF
-        sysctl --system >/dev/null 2>&1 || true
-        IFACE="$(ip -o route show default | awk '{print $5; exit}' || true)"
-        if [ -n "${IFACE:-}" ]; then
-            tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
-        fi
-        ok "BBR + FQ включены (${IFACE:-?})"
-    else
-        warn "BBR недоступен в ядре — оставлен текущий алгоритм"
-    fi
-
-    # --- journald ---------------------------------------------------------
-    mkdir -p /etc/systemd/journald.conf.d
-    cat > /etc/systemd/journald.conf.d/99-remnawave.conf <<'EOF'
-[Journal]
-SystemMaxUse=500M
-SystemMaxFileSize=50M
-EOF
-    systemctl restart systemd-journald >/dev/null 2>&1 || true
-    ok "journald ограничен 500M"
-
-    systemctl daemon-reload
-fi
+hdr "5. Тюнинг системы"
+if [ "$SWAP_EXPLICIT" = true ]; then swap_section; fi
+apply_tuning
 
 # ============================================================================
 # 6. Сеть: схема с одним или двумя IP
@@ -1942,17 +2017,22 @@ done
 hdr "8. Remnawave Node"
 mkdir -p "$NODE_DIR" /var/log/remnanode "$NODE_DIR/cert"
 chmod 700 "$NODE_DIR/cert"
-snapshot_node || die "Не удалось сохранить ноду для отката"
+# Снимок создан до изменения ответов и сетевых настроек.
 backup "$NODE_DIR/docker-compose.yml"; backup "$NODE_DIR/.env"
 
-cat > "$NODE_DIR/.env" <<EOF
+NODE_CHANGED=true
+umask 077
+cat > "$NODE_DIR/.env.new" <<EOF
 ### NODE ###
 NODE_PORT=$NODE_PORT
 SECRET_KEY=$SECRET_KEY
 EOF
-chmod 600 "$NODE_DIR/.env"
+chmod 600 "$NODE_DIR/.env.new"
+mv -fT "$NODE_DIR/.env.new" "$NODE_DIR/.env"
+umask 022
 
 # export:node-compose
+if [ ! -f "$NODE_DIR/docker-compose.yml" ]; then
 cat > "$NODE_DIR/docker-compose.yml" <<EOF
 services:
   remnanode:
@@ -1965,8 +2045,6 @@ services:
     stop_grace_period: 30s
     env_file:
       - .env
-    cap_add:
-      - NET_ADMIN
     volumes:
       - /var/log/remnanode:/var/log/remnanode
       # сертификат selfsteal для Hysteria2 (TLS-инбаунд внутри Xray);
@@ -1982,6 +2060,8 @@ services:
         max-size: "10m"
         max-file: "3"
 EOF
+fi
+( cd "$NODE_DIR" && compose config -q ) || die "Проверьте сохранённый Compose для ноды."
     # export:end
 ok "docker-compose.yml и .env созданы в $NODE_DIR"
 
@@ -1996,8 +2076,8 @@ ConditionPathExists=$NODE_DIR/docker-compose.yml
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$NODE_DIR
-ExecStart=$DOCKER_BIN compose up -d --remove-orphans
-ExecReload=$DOCKER_BIN compose up -d --remove-orphans
+ExecStart=$DOCKER_BIN compose up -d
+ExecReload=$DOCKER_BIN compose up -d
 ExecStop=$DOCKER_BIN compose down
 TimeoutStartSec=300
 TimeoutStopSec=120
@@ -2008,7 +2088,6 @@ EOF
 
 note "Запускаю ноду…"
 if ! start_node; then
-    rollback_node || warn "Откат ноды не восстановил API; снимок: $NODE_SNAPSHOT"
     die "Нода не запустилась или API $NODE_PORT не слушает. Смотрите: docker compose -f $NODE_DIR/docker-compose.yml logs"
 fi
 systemctl daemon-reload
@@ -2245,8 +2324,8 @@ ConditionPathExists=$SELFSTEAL_DIR/docker-compose.yml
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$SELFSTEAL_DIR
-ExecStart=$DOCKER_BIN compose up -d --remove-orphans
-ExecReload=$DOCKER_BIN compose up -d --remove-orphans
+ExecStart=$DOCKER_BIN compose up -d
+ExecReload=$DOCKER_BIN compose up -d
 ExecStop=$DOCKER_BIN compose down
 TimeoutStartSec=180
 TimeoutStopSec=60
@@ -2526,16 +2605,7 @@ else
     note "Автообновление ноды выключено"
 fi
 
-# Обновления безопасности ОС — без автоматической перезагрузки
-export DEBIAN_FRONTEND=noninteractive
-apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 || warn "unattended-upgrades не установился"
-cat > /etc/apt/apt.conf.d/99-rw-unattended <<'EOF'
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-Unattended-Upgrade::Automatic-Reboot "false";
-Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
-EOF
-ok "Обновления безопасности ОС включены (без автоперезагрузки)"
+# Политикой обновлений ОС управляет администратор VPS.
 
 # ============================================================================
 # 12. Обслуживание: логи и очистка
