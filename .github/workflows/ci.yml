@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'fix/**']
+    branches: [main, 'fix/**', 'codex/installer-v2-rc']
   pull_request:
   workflow_dispatch:
 

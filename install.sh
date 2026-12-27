@@ -53,11 +53,11 @@
 
 set -euo pipefail
 
-VERSION="1.3.5"
+VERSION="1.3.6"
 
 REPO_OWNER="Asteliat"
 REPO_NAME="remnanode-installer"
-REPO_BRANCH="main"
+REPO_BRANCH="codex/installer-v2-rc"
 RAW_BASE="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}"
 TEMPLATES_BASE="${RAW_BASE}/templates"
 
@@ -617,12 +617,15 @@ swap_section() {
 
 ask() { # ask VAR "текст" "дефолт"
     local __var="$1" __prompt="$2" __def="${3:-}" __val=""
-    if [ "$ASSUME_YES" = true ] && [ -n "${!__var:-}" ]; then return 0; fi
+    if [ "$ASSUME_YES" = true ]; then
+        [ -n "${!__var:-}" ] || die "Заполните параметр $__var в командной строке."
+        return 0
+    fi
     if [ -n "$__def" ]; then
-        read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF} [${__def}]: ")" __val || true
+        read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF} [${__def}]: ")" __val || die "Ввод завершён. Операция отменена."
         [ -z "$__val" ] && __val="$__def"
     else
-        read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF}: ")" __val || true
+        read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF}: ")" __val || die "Ввод завершён. Операция отменена."
     fi
     printf -v "$__var" '%s' "$__val"
 }
@@ -634,22 +637,30 @@ ask_yesno() { # ask_yesno VAR "текст" default(y/n)
         y|yes|да|д|1|true|on) __def=y ;;
         *) __def=n ;;
     esac
-    if [ "$__def" = "y" ]; then __hint="Д/н"; else __hint="д/Н"; fi
+    if [ "$__def" = "y" ]; then __hint="Y/n"; else __hint="y/N"; fi
     while true; do
-        read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF} [${__hint}]: ")" __val || true
+        read -r -p "$(echo -e "${C_BLD}${__prompt}${C_OFF} [${__hint}]: ")" __val || die "Ввод завершён. Операция отменена."
+        __val="${__val%$'\r'}"
         __val="${__val:-$__def}"
         case "${__val,,}" in
-            y|yes|д|да) printf -v "$__var" '%s' "yes"; return 0 ;;
-            n|no|н|нет) printf -v "$__var" '%s' "no"; return 0 ;;
-            *) warn "Ответьте «д» (да) или «н» (нет)" ;;
+            y|yes|д|да|Д|Да|ДА) printf -v "$__var" '%s' "yes"; return 0 ;;
+            n|no|н|нет|Н|Нет|НЕТ) printf -v "$__var" '%s' "no"; return 0 ;;
+            *) warn "Введите Y для согласия или n для отказа." ;;
         esac
     done
+}
+
+confirm_install() {
+    [ "$ASSUME_YES" = true ] && return 0
+    local confirmed=""
+    ask_yesno confirmed "Применить перечисленные изменения?" n
+    [ "$confirmed" = yes ] || die "Отменено. Настройки не изменены."
 }
 
 backup() {
     local f="$1"
     [ -e "$f" ] || return 0
-    cp -a "$f" "${f}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+    cp -a "$f" "${f}.bak.$(date +%Y%m%d-%H%M%S)" || die "Не удалось создать копию $f"
 }
 
 fetch() { # fetch URL DEST
@@ -1202,7 +1213,8 @@ if [ -z "$SECRET_KEY" ]; then
     note "SECRET_KEY выдаётся панелью при создании ноды (Nodes → Management → +)."
     note "Скопируйте его из формы создания ноды и вставьте сюда."
     while [ -z "$SECRET_KEY" ]; do
-        ask SECRET_KEY "Ключ ноды из панели (SECRET_KEY)" ""
+        read -rs -p "Ключ ноды (ввод скрыт) " SECRET_KEY || die "Ввод завершён"
+        echo
         if [ -z "$SECRET_KEY" ]; then
             if [ ! -t 0 ]; then die "Ввод недоступен — передайте --secret-key KEY"; fi
             warn "Ключ обязателен."
@@ -1216,7 +1228,7 @@ if ! secret_key_valid "$SECRET_KEY"; then
     die "Некорректный SECRET_KEY: недопустимы ' \" \\ \$ # пробел и перевод строки — они ломают answers.env и .env ноды"
 fi
 [ "${#SECRET_KEY}" -ge 16 ] || warn "SECRET_KEY короче 16 символов — проверьте, что скопировали целиком."
-ok "SECRET_KEY: ${SECRET_KEY:0:6}…${SECRET_KEY: -4} (${#SECRET_KEY} символов)"
+ok "Ключ ноды принят."
 
 # --- Порт подключения ------------------------------------------------------
 # Один порт на все транспорты: и xHTTP, и gRPC, и TCP слушают его в панели.
@@ -1411,7 +1423,7 @@ if [ "$DUAL_IP" = "yes" ]; then
             die "Адрес $IP1 не настроен на сервере. Назначьте его и повторите запуск."
         fi
         while true; do
-            read -r -p "$(echo -e "  ${C_BLD}Продолжить всё равно? [д/н]${C_OFF}: ")" _cont || true
+            read -r -p "$(echo -e "  ${C_BLD}Продолжить всё равно? [y/N]${C_OFF}: ")" _cont || true
             case "$(norm_yn "${_cont:-}")" in
                 yes) break ;;
                 no)  die "Остановлено: назначьте $IP1 и запустите снова." ;;
@@ -1465,7 +1477,8 @@ if [ "$ALERTS" = "yes" ]; then
     note "   curl -s \"https://api.telegram.org/bot<ТОКЕН>/getUpdates\" | grep -o '\"id\":[-0-9]*' | head -1"
     while [ -z "$TG_TOKEN" ] || ! [[ "$TG_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]]; do
         [ "$ASSUME_YES" = true ] && die "Укажите корректный --tg-token"
-        ask TG_TOKEN "Токен бота" "${TG_TOKEN:-}"
+        read -rs -p "Токен бота (ввод скрыт) " TG_TOKEN || die "Ввод завершён"
+        echo
         [[ "$TG_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || warn "Формат токена: 123456789:AA..."
     done
     while [ -z "$TG_CHAT" ] || ! [[ "$TG_CHAT" =~ ^-?[0-9]+$ ]]; do
@@ -1474,13 +1487,6 @@ if [ "$ALERTS" = "yes" ]; then
         [[ "$TG_CHAT" =~ ^-?[0-9]+$ ]] || warn "chat_id — это число (для канала с минусом)"
     done
     ok "Алерты включены (chat_id: $TG_CHAT)"
-    # проверяем, что бот/чат рабочие, но не блокируем установку
-    if curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-            -d "chat_id=${TG_CHAT}" --data-urlencode "text=✅ remnawave-installer: алерты подключены" >/dev/null 2>&1; then
-        ok "Тестовое сообщение отправлено"
-    else
-        warn "Не удалось отправить тестовое сообщение — проверьте токен/chat_id"
-    fi
 else
     note "Алерты выключены"
 fi
@@ -1518,12 +1524,7 @@ say "    алерты Telegram ... ${ALERTS}"
 say "    бэкап конфигов .... ежедневно, хранится 14 копий"
 say ""
 
-if [ "$ASSUME_YES" = false ]; then
-    read -r -p "$(echo -e "${C_BLD}Продолжить установку?${C_OFF} [Д/н]: ")" confirm || true
-    case "${confirm:-y}" in
-        n|N|no|No|NO) die "Отменено пользователем." ;;
-    esac
-fi
+confirm_install
 
 # На общем сервере сначала проверяем конфликт, только потом меняем конфиги.
 command -v ss >/dev/null 2>&1 || die "Для проверки портов установите iproute2 (ss) и повторите запуск"
@@ -1533,6 +1534,11 @@ if [ "$USE_SELFSTEAL" = yes ]; then
     for _port in 80 "$SELFSTEAL_PORT"; do
         check_port_owner "$_port" selfsteal || die "Порт $_port занят чужой службой или владелец неизвестен. Существующий Caddy не трогаю; объедините конфиги вручную."
     done
+    if [ ! -e "$SELFSTEAL_DIR/Caddyfile" ] && {
+        [ -e "$SELFSTEAL_DIR/.env" ] || [ -e "$SELFSTEAL_DIR/docker-compose.yml" ] || [ -e "$SELFSTEAL_DIR/html/index.html" ]
+    }; then
+        die "Найден сайт без Caddyfile. Восстановите файл до установки. Данные не изменены."
+    fi
     if [ -e "$SELFSTEAL_DIR/Caddyfile" ]; then
         [ -f "$SELFSTEAL_DIR/docker-compose.yml" ] && [ -f "$SELFSTEAL_DIR/.env" ] \
             || die "Неполный существующий selfsteal: нужны compose и .env. Автоматическая перезапись запрещена."
@@ -1637,39 +1643,7 @@ DOCKER_BIN="$(command -v docker || true)"
 [ -n "$DOCKER_BIN" ] || DOCKER_BIN="/usr/bin/docker"
 note "docker: $DOCKER_BIN"
 
-# --- daemon.json: ротация логов + live-restore -------------------------------
-DAEMON_RESTART=false
-mkdir -p /etc/docker
-if [ -s /etc/docker/daemon.json ] && ! grep -q '"log-opts"' /etc/docker/daemon.json; then
-    warn "/etc/docker/daemon.json уже существует — заменяю (бэкап рядом)"
-fi
-if ! grep -q '"log-opts"' /etc/docker/daemon.json 2>/dev/null; then
-    backup /etc/docker/daemon.json
-    cat > /etc/docker/daemon.json <<'EOF'
-{
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "10m", "max-file": "3" },
-  "live-restore": true,
-  "userland-proxy": false,
-  "iptables": true
-}
-EOF
-    DAEMON_RESTART=true
-    ok "docker daemon: логи 10m×3, live-restore"
-else
-    ok "docker daemon.json уже настроен — не трогаю"
-fi
-
-if [ "$DAEMON_RESTART" = true ]; then
-    if [ -n "$(docker ps -q 2>/dev/null || true)" ]; then
-        warn "есть запущенные контейнеры — новые настройки демона применятся"
-        note "после их перезапуска (или перезагрузки сервера)"
-    elif systemctl restart docker >/dev/null 2>&1; then
-        ok "docker перезапущен с новым конфигом"
-    else
-        warn "docker не перезапустился — настройки применятся при следующем старте"
-    fi
-fi
+# Ротация задаётся в Compose для каждого нашего сервиса.
 
 # ============================================================================
 # 5. Тюнинг системы
@@ -2166,6 +2140,11 @@ services:
     image: $CADDY_IMAGE
     container_name: selfsteal
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     network_mode: host
     stop_grace_period: 15s
     # Caddyfile использует {\$SELF_STEAL_DOMAIN}/{\$SELF_STEAL_PORT} — переменные
@@ -2859,9 +2838,6 @@ systemctl enable --now rw-healthcheck.timer >/dev/null 2>&1 || warn "healthcheck
 systemctl enable --now rw-backup.timer >/dev/null 2>&1 || warn "бэкап-таймер не включился"
 ok "healthcheck раз в 5 минут, бэкап конфигов ежедневно (хранится 14 копий)"
 
-# первый прогон — чтобы не ждать 5 минут
-/usr/local/sbin/rw-healthcheck.sh >/dev/null 2>&1 || true
-/usr/local/sbin/rw-backup.sh create >/dev/null 2>&1 || warn "первый бэкап не создался"
 
 # --- меню управления nodego -------------------------------------------------
 NODEGO_OK=false
@@ -3587,14 +3563,8 @@ cat > /etc/logrotate.d/remnanode <<'EOF'
 }
 EOF
 
-cat > /etc/cron.d/remnawave-maintenance <<'EOF'
-# journald ограничен через /etc/systemd/journald.conf.d, отдельная чистка не нужна
-# страховка по логам docker (поверх log-opts)
-30 4 * * * root find /var/lib/docker/containers -name '*-json.log' -size +100M -exec truncate -s 50M {} \; 2>/dev/null || true
-# Образы не чистим: они могут понадобиться для отката других проектов.
-EOF
-chmod 644 /etc/cron.d/remnawave-maintenance /etc/logrotate.d/remnanode
-ok "logrotate для ноды + cron-обслуживание"
+chmod 644 /etc/logrotate.d/remnanode
+ok "Ротация логов ноды настроена"
 
 # ============================================================================
 # 13. Готовые конфиги для панели
@@ -3711,6 +3681,8 @@ if [ "$USE_SELFSTEAL" = yes ]; then
     wait_service selfsteal "$SELFSTEAL_PORT" || die "Итоговая проверка: Caddy недоступен"
     [ "$CERT_OK" = true ] || die "Установка неполная: доверенный HTTPS selfsteal пока не работает"
 fi
+/usr/local/sbin/rw-backup.sh create >/dev/null || die "Первая полная копия не создана"
+/usr/local/sbin/rw-healthcheck.sh --report || warn "Проверьте nodego doctor"
 hdr "Готово"
 say ""
 say "  ${C_BLD}1) В панели Remnawave:${C_OFF}"
