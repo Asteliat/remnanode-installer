@@ -1,0 +1,77 @@
+name: Disposable installer rehearsal
+
+on:
+  push:
+    branches: ['codex/installer-v2-rc']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    name: Ubuntu VM · preview, install, rerun and backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release and stage a local API stand-in
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/assemble.py --check
+          python3 tools/assemble.py --zip "$RUNNER_TEMP/rc.zip"
+          unzip -q "$RUNNER_TEMP/rc.zip" -d "$RUNNER_TEMP/rc"
+          cd "$RUNNER_TEMP/rc/remnanode-installer"
+          sha256sum --status -c SHA256SUMS
+          # Never start the Remnawave node daemon. Keep the image's actual Xray
+          # for configuration checks. Only a temporary loopback HTTP port is bound.
+          image=$(awk -F'"' '/^NODE_IMAGE=/{print $2;exit}' install.sh)
+          mkdir -p "$RUNNER_TEMP/mock"
+          cat >"$RUNNER_TEMP/mock/main.go" <<'GO'
+          package main
+          import ("net/http"; "os")
+          func main() {
+            if err := http.ListenAndServe("127.0.0.1:"+os.Getenv("NODE_PORT"),nil); err != nil { panic(err) }
+          }
+          GO
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/mock/api" "$RUNNER_TEMP/mock/main.go"
+          printf 'FROM %s\nCOPY api /api\nENTRYPOINT ["/api"]\nCMD []\n' "$image" > "$RUNNER_TEMP/mock/Dockerfile"
+          docker build --network none -t 127.0.0.1:19996/fixture:local "$RUNNER_TEMP/mock"
+          sed -i 's|^NODE_IMAGE=.*|NODE_IMAGE="127.0.0.1:19996/fixture:local"|' install.sh
+      - name: Rehearse on this disposable hosted runner only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cd "$RUNNER_TEMP/rc/remnanode-installer"
+          test ! -e /opt/remnanode
+          test ! -e /etc/remnawave-setup
+          mkdir -p "$RUNNER_TEMP/save"
+          args=(--yes --panel-ip 192.0.2.10 --node-port 19413 --connect-port 19414 --no-selfsteal --no-autoupdate --no-dns --skip-firewall --skip-netcheck)
+          umask 077
+          openssl rand -hex 32 > "$RUNNER_TEMP/key"
+          trap 'rm -f -- "$RUNNER_TEMP/key"' EXIT
+          sudo bash install.sh "${args[@]}" --dry-run
+          test ! -e /etc/remnawave-setup
+          test ! -e /var/log/remnawave-setup.log
+          sudo bash install.sh "${args[@]}" --secret-key-file "$RUNNER_TEMP/key"
+          sudo nodego configs selected > "$RUNNER_TEMP/save/before"
+          sudo nodego backup list | grep -q 'remnawave-'
+          sudo test -x /usr/local/sbin/rw-node-update.sh
+          ! systemctl is-enabled --quiet rw-node-update.timer
+          test ! -f /etc/systemd/system/rw-secondary-ip.service
+          before=$(docker inspect -f '{{.State.StartedAt}}' remnanode)
+          sudo bash install.sh "${args[@]}"
+          sudo nodego configs selected | cmp -s - "$RUNNER_TEMP/save/before"
+          test "$before" = "$(docker inspect -f '{{.State.StartedAt}}' remnanode)"
+          sudo bash install.sh --manager-only --yes
+          sudo nodego fakedns | grep 'FakeDNS' >/dev/null
+          sudo nodego doctor --json | python3 -c 'import json,sys; assert json.load(sys.stdin)'
+          last=$(sudo nodego backup list | sed -n 1p)
+          sudo nodego backup verify "$last"
+          sudo nodego restore "$last" --dry-run
+          ! sudo grep -qFf "$RUNNER_TEMP/key" /var/log/remnawave-setup.log
+          echo 'Rehearsal passed. No panel connected.'
