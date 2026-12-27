@@ -157,7 +157,7 @@ jobs:
       - name: Embedded scripts are valid bash
         run: |
           set -euo pipefail
-          awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-secondary-ip.sh/{f=1;next} f&&/^SCRIPT_EOF$/{exit} f' install.sh > /tmp/secondary.sh
+          awk '/^[[:space:]]*cat (.* )?<<.*SCRIPT_EOF/{f=1;next} f&&/^SCRIPT_EOF$/{exit} f' install.sh > /tmp/secondary.sh
           awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-node-update.sh/{f=1;next} f&&/^EOS$/{exit} f' install.sh > /tmp/update.sh
           awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-healthcheck.sh/{f=1;next} f&&/^HEALTH_EOF$/{exit} f' install.sh > /tmp/health.sh
           awk '/^[[:space:]]*cat > \/usr\/local\/sbin\/rw-backup.sh/{f=1;next} f&&/^BACKUP_EOF$/{exit} f' install.sh > /tmp/backup.sh
@@ -205,7 +205,7 @@ jobs:
           RW_STATE_DIR=/tmp/state1 bash /tmp/rw-configs.sh generate
           python3 tests/validate_generated.py /tmp/state1/configs --before /tmp/configs-before
           RW_STATE_DIR=/tmp/state1 bash /tmp/rw-configs.sh brief
-          RW_STATE_DIR=/tmp/state1 bash /tmp/rw-configs.sh keys
+          RW_STATE_DIR=/tmp/state1 bash /tmp/rw-configs.sh keys >/dev/null
           RW_STATE_DIR=/tmp/state1 bash /tmp/rw-configs.sh path tcp
 
       - name: Validate generated JSON
@@ -244,9 +244,9 @@ jobs:
                   rs = st['realitySettings']
                   assert rs['target'] == '127.0.0.1:9443', rs['target']
                   assert rs['serverNames'] == ['node.example.com'], rs['serverNames']
-                  assert re.fullmatch(r'[A-Za-z0-9_-]{43}', rs['privateKey']), rs['privateKey']
-                  assert len(rs['shortIds']) == 6, rs['shortIds']
-                  assert all(re.fullmatch(r'[0-9a-f]{16}', s) for s in rs['shortIds']), rs['shortIds']
+                  assert re.fullmatch(r'[A-Za-z0-9_-]{43}', rs['privateKey'])
+                  assert len(rs['shortIds']) == 6
+                  assert all(re.fullmatch(r'[0-9a-f]{16}', s) for s in rs['shortIds'])
                   assert st['network'] == name, (name, st['network'])
                   if name == 'grpc':
                       assert st['grpcSettings']['serviceName']
@@ -282,6 +282,26 @@ jobs:
           print('fallback ok')
           PY
 
+      - name: Все пять режимов 2.0 дают по одному JSON для панели
+        run: |
+          set -euo pipefail
+          umask 077
+          for mode in xhttp mixed hy2 grpc tcp; do
+            export RW_STATE_DIR="/tmp/selected-$mode"
+            mkdir -p "$RW_STATE_DIR"
+            hy=no
+            site=yes
+            case "$mode" in mixed|hy2) hy=yes ;; esac
+            if [ "$mode" = hy2 ]; then site=no; fi
+            printf "PROFILE='%s'\nHYSTERIA='%s'\nDOMAIN='node.example.com'\nUSE_SELFSTEAL='%s'\n" \
+              "$mode" "$hy" "$site" > "$RW_STATE_DIR/answers.env"
+            bash /tmp/rw-configs.sh check
+            bash /tmp/rw-configs.sh generate
+            files=("$RW_STATE_DIR"/configs/*.json)
+            test "${#files[@]}" -eq 1
+            bash /tmp/rw-configs.sh show selected | cmp -s - "${files[0]}"
+          done
+
       - name: Проверка всех профилей настоящим Xray
         run: |
           set -euo pipefail
@@ -289,7 +309,7 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
             -subj /CN=node.example.com \
             -keyout /tmp/ci-cert/private.key -out /tmp/ci-cert/fullchain.crt
-          for state in state1 state2; do
+          for state in state1 state2 selected-{xhttp,mixed,hy2,grpc,tcp}; do
             docker run --rm --entrypoint sh \
               -v "/tmp/$state/configs:/configs:ro" \
               -v /tmp/ci-cert:/etc/remnanode/cert:ro \
