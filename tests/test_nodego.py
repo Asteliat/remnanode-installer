@@ -54,7 +54,6 @@ docker() { return 19; }
 systemctl() { return 19; }
 resolvectl() { return 19; }
 ufw() { return 19; }
-sysbench() { return 19; }
 getent() { return 19; }
 set_answer() { printf '%s=%s\n' "$1" "$2" >> "$ROOT/answers.log"; }
 '''
@@ -108,7 +107,7 @@ class NodegoTests(unittest.TestCase):
             code += function(name) + "\n"
         # Перенаправляем фиксированные пути внешних скриптов до их запуска.
         code = code.replace("/usr/local/sbin/", "$ROOT/bin/")
-        code = code.replace("/tmp/nodego-checks.XXXXXXXXXX", "$ROOT/tmp/nodego-checks.XXXXXXXXXX")
+        code = code.replace("/usr/local/share/remnanode/", "$ROOT/bin/")
         code += body + "\n"
         if main:
             code += SOURCE.split("# ------------------------------------------------------------------- главное\n", 1)[1].split("\nwhile true; do", 1)[0]
@@ -150,48 +149,38 @@ cli_swap() { return 37; }
     def test_pause_preserves_error(self):
         self.assert_shell([], "(exit 29); pause", 29)
 
-    def test_check_private_cleanup_and_status(self):
-        self.assert_shell(["check_run"], r'''
-ensure_pkgs() { return 0; }
-check_dl() {
-    echo "$(dirname "$2")" >> "$ROOT/paths"
-    [ "$(stat -c %a "$(dirname "$2")")" = 700 ] || return 89
-    printf '#!/usr/bin/env bash\nexit 31\n' > "$2"
-}
-check_run https://invalid.test/../../evil; rc=$?
-[ "$rc" = 31 ] || exit 80
-check_run https://invalid.test/../../evil; rc=$?
-[ "$rc" = 31 ] || exit 81
-[ "$(sort -u "$ROOT/paths" | wc -l)" = 2 ] || exit 82
-while read -r path; do [ ! -e "$path" ] || exit 83; done < "$ROOT/paths"
+    def test_check_alias_passes_report_options_and_status(self):
+        for command in ("doctor", "check", "checks"):
+            for options in ((), ("--json", "--full", "--strict")):
+                with self.subTest(command=command, options=options):
+                    result = self.assert_shell(["cli"], r'''
+cat > "$ROOT/bin/rw-healthcheck.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "$*"
+exit 37
+STUB
+chmod +x "$ROOT/bin/rw-healthcheck.sh"
+''', 37, args=(command, *options), main=True)
+                    self.assertEqual(result.stdout.strip(), " ".join(("--report", *options)))
+
+    def test_retired_checks_cannot_download_or_execute(self):
+        result = self.assert_shell(["cli"], r'''
+curl() { exit 91; }
+wget() { exit 92; }
+for mode in ip region bench-ru bench yabs instagram dpi cpu quick; do
+    cli check "$mode"; rc=$?
+    [ "$rc" = 2 ] || exit 80
+done
 ''')
+        self.assertIn("nodego doctor", result.stdout + result.stderr)
+        self.assertNotRegex(SOURCE, r"(?m)^(?:check_run|check_dl|menu_checks|ensure_pkgs|sysbench_cpu)\(")
+        self.assertNotIn("$RAW_BASE/install.sh", SOURCE)
 
-    def test_check_download_failure_cleanup(self):
-        self.assert_shell(["check_run"], r'''
-ensure_pkgs() { return 0; }
-check_dl() { echo "$(dirname "$2")" > "$ROOT/path"; return 1; }
-check_run https://invalid.test/check; rc=$?
-[ "$rc" = 1 ] && [ ! -e "$(cat "$ROOT/path")" ]
-''')
-
-    def test_check_signal_cleanup(self):
-        self.assert_shell(["check_run"], r'''
-ensure_pkgs() { return 0; }
-check_dl() {
- echo "$(dirname "$2")" > "$ROOT/path"
- printf '#!/usr/bin/env bash\nkill -TERM "$PPID"\n' > "$2"
-}
-check_run https://invalid.test/check; rc=$?
-[ "$rc" = 143 ] && [ ! -e "$(cat "$ROOT/path")" ]
-''')
-
-    def test_wrapped_checks_propagate_errors(self):
-        for name in ("check_ip", "check_region", "check_bench_ru", "check_bench_world", "check_yabs", "check_instagram", "check_dpi", "check_cpu", "check_quick"):
-            with self.subTest(name=name):
-                self.assert_shell([name], 'check_head() { :; }; check_run() { return 32; }; sysbench_cpu() { return 32; }; outbound_check() { :; }; ' + name, 32)
-
-    def test_sysbench_failure(self):
-        self.assert_shell(["sysbench_cpu"], "ensure_pkgs() { :; }; sysbench_cpu", 19)
+    def test_help_only_lists_supported_diagnostics(self):
+        result = self.assert_shell(["cli"], "cli --help")
+        self.assertIn("nodego check", result.stdout)
+        self.assertIn("--strict", result.stdout)
+        self.assertNotRegex(result.stdout, r"(?i)bench|yabs|instagram|dpi")
 
     def test_update_wrapper_failure(self):
         self.assert_shell(["update_now"], r'''
@@ -225,35 +214,61 @@ restore_menu <<<'1'
         self.assert_shell(["hy_test"], "cfg_run() { return 25; }; hy_test", 1)
         self.assert_shell(["hy_core"], "node_xray_version() { :; }; hy_core", 1)
 
-    def test_swap_propagates_script_failure(self):
-        self.assert_shell(["swap_apply", "cli_swap"], r'''
-mktemp() { command mktemp "$ROOT/tmp/swap.XXXXXXXX"; }
-curl() { printf '#!/usr/bin/env bash\nexit 36\n' > "${@: -1}"; }
-cli_swap 1G; rc=$?
-[ "$rc" = 36 ] || exit 88
-[ -z "$(ls -A "$ROOT/tmp")" ]
+    def test_swap_local_helper_receives_valid_size_and_propagates_errors(self):
+        self.assert_shell(["cli", "swap_apply", "cli_swap"], r'''
+curl() { exit 91; }
+wget() { exit 92; }
+swap_show() { :; }
+cat > "$ROOT/bin/swap.sh" <<'STUB'
+printf '%s\n' "$*" >> called
+exit 36
+STUB
+for size in auto 128 512M 1G 2g; do
+    cli swap "$size"; rc=$?
+    [ "$rc" = 36 ] || exit 80
+    grep -Fxq -- "--swap-only --swap-size $size --yes" called || exit 81
+done
 ''')
 
-    def test_firewall_both_source_and_failures(self):
-        for source in ("192.0.2.4", ""):
-            for fail in ("", "udp"):
-                with self.subTest(source=source, fail=fail):
-                    self.assert_shell(["ports_add", "is_port", "is_ipv4"], r'''
-have() { return 0; }
-ufw() { [ "$1" = status ] && return 0; echo "$*" >> "$ROOT/ufw.log"; case "$*" in *udp*) [ -z "$FAIL" ] ;; *) return 0 ;; esac; }
-FAIL=''' + repr(fail) + r'''
-ports_add <<'INPUT'
-8443
-both
-''' + source + r'''
-regression
-INPUT
-rc=$?
-[ "$rc" = ''' + ("1" if fail else "0") + r''' ] || exit 81
-[ "$(wc -l < "$ROOT/ufw.log")" = 2 ] || exit 82
-! grep -q 'proto both' "$ROOT/ufw.log" || exit 83
-grep -q tcp "$ROOT/ufw.log" && grep -q udp "$ROOT/ufw.log"
+    def test_swap_fails_closed_when_missing_or_invalid(self):
+        result = self.assert_shell(["cli", "swap_apply", "cli_swap"], r'''
+curl() { exit 91; }
+wget() { exit 92; }
+cli swap 1G; rc=$?
+[ "$rc" = 1 ] || exit 80
+printf 'touch called\n' > "$ROOT/bin/swap.sh"
+for value in off 0 1M 08G 2.5G '--yes' '1G; true' '1M2G' '1GB'; do
+    ! cli swap "$value" || exit 81
+done
+! cli swap 1G extra || exit 82
+[ ! -e called ]
 ''')
+        self.assertIn("--manager-only", result.stdout + result.stderr)
+
+    def test_swap_auto_cancellation_never_writes(self):
+        self.assert_shell(["cli", "swap_apply", "cli_swap", "confirm"], r'''
+swap_show() { echo status >> seen; }
+printf 'touch called\n' > "$ROOT/bin/swap.sh"
+cli swap </dev/null
+cli swap auto <<<""
+cli swap auto <<<"нет"
+[ -s seen ] && [ ! -e called ]
+''')
+
+    def test_ports_is_read_only_and_propagates_status_failure(self):
+        self.assert_shell(["cli", "ports_list"], r'''
+have() { [ "$1" = ufw ]; }
+ufw() { echo "$*" >> called; [ "$*" = "status verbose" ] && [ "$FAIL" = no ]; }
+FAIL=no
+cli ports || exit 80
+FAIL=yes
+cli ports; rc=$?
+[ "$rc" = 1 ] || exit 81
+! cli ports add 443 || exit 82
+! cli ports delete 1 || exit 83
+[ "$(wc -l < called)" = 2 ] && [ "$(grep -c '^status verbose$' called)" = 2 ]
+''')
+        self.assertNotRegex(SOURCE, r"(?m)^(?:ports_add|ports_del|menu_ports)\(")
 
     def test_autoupdate_failure_does_not_persist(self):
         self.assert_shell(["toggle_autoupdate"], r'''
